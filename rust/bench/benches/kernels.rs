@@ -21,6 +21,7 @@ use long_screen::kernels::motion::{
 use long_screen::kernels::pyramid::assemble_parent;
 use long_screen::kernels::raster::{downscale_gray, downscaled_size, grayscale};
 use long_screen::kernels::region::Region;
+use long_screen::kernels::regions::band_collapse;
 use long_screen::kernels::voting::Ring;
 use long_screen::kernels::yuv::{self, Format, Plane, Signal};
 use long_screen_bench::{load_fixture, manifest};
@@ -336,6 +337,18 @@ fn layers_learn(bencher: divan::Bencher, case: &str) {
                 Some((&p.rgba[a], &p.rgba[b], p.width, p.height)),
             )
         });
+}
+
+/// The top band's collapse (issue #1), looked for once per run over every informative frame: 2,000 frames (half a
+/// minute at 60 fps) and 36,000 (ten minutes), made up rather than read from a case, whose windows hold three frames.
+/// The page starts near row 40 in every frame, so every split is weighed in full. Each split moves the counts on by one
+/// frame: the time grows with the length, not with its square.
+#[divan::bench(args = [2_000, 36_000])]
+fn regions_band_collapse(bencher: divan::Bencher, frames: u32) {
+    let series: Vec<(u32, u32)> = (0..frames)
+        .map(|i| (i, 40 + (i * 7 + i / 3) % 40))
+        .collect();
+    bencher.bench_local(|| band_collapse(&series, 4));
 }
 
 #[divan::bench(args = cases())]
