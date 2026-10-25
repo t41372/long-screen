@@ -54,7 +54,7 @@ Deno 测试与浏览器跑的是同一份 Wasm 核心（不像迁移前那样"�
 
 MP4/MOV 解析普通 sample table 与 fragmented `trun`：DTS/CTS、sync sample、chunk offset、size table、旋转、简单编辑列表。**composition offset 始终按有符号读取**：ISO 14496-12 只规定 version 1 有符号，但 QuickTime / ReplayKit 在 version 0 的 `ctts` 里写负偏移，按无符号读会得到约 7,158,278 秒的时间戳并判定帧序倒退——这正是本项目最初对真实 iOS 录屏全部失败的原因。
 
-WebCodecs 支持查询在启动前完成。按展示顺序消费输出、处理 B 帧、主动 `close()`；背压限制 decode queue、输出队列与在途请求。解码期的异常一律显式化，不静默：负时间戳帧按容器语义不展示但**计数并上报**；时间戳倒退时保留解码器顺序并上报，不再中止整段录屏；首帧尺寸与容器声明不符时以码流为准并上报，其后的尺寸变化保留前缀并报错。
+WebCodecs 支持查询在启动前完成。按展示顺序消费输出、处理 B 帧、主动 `close()`；背压限制 decode queue、输出队列与在途请求。规范要求解码器按展示顺序输出，但 WebKit 的解码器会把一部分 B 帧按解码顺序交回（`tests/fixtures/bframes-pyramid.mp4` 的 90 帧里有 35 帧，示范录屏加上 `-bf 3` 后 343 帧里有 76 次倒退；Chrome 与原生解码都正确），所以 demux 遍历样本表时记下 `reorderDepth`（解码顺序里排在某个包前面、却在它之后展示的包最多几个，往回看 16 个包，H.264/HEVC 的重排上限），`PreciseSource` 把解码器交出的帧先放进这么深的有序缓冲，每次放出时间戳最早的一帧，冲刷完再按序放出剩下的。真实录屏的这个深度都是 2，在本来就有序的 Chrome 上只是每帧晚两帧离开，c.mov 的瓦片逐位相同、耗时没有变化。解码期的异常一律显式化，不静默：负时间戳帧按容器语义不展示但**计数并上报**；时间戳倒退时保留解码器顺序并上报，不再中止整段录屏；首帧尺寸与容器声明不符时以码流为准并上报，其后的尺寸变化保留前缀并报错。
 
 扫描趟结束时拿处理到的帧数核对「期望帧数」（`MediaInfo.frameCount`，减去负时间戳跳过的帧），少了就报 `PASS_FRAME_COUNT_MISMATCH` 并把结果标为部分完成。期望帧数指解码器会交出的帧数，不是容器列出的样本数，两者在 iPhone 和 Mac 录屏上常差一帧：轨道唯一的编辑段结束处还列着一个样本（8 段公开录屏里有 5 段：test_4、test_6、test_7 的这个样本正好从编辑段终点开始，test_5 的在终点之后，test_8 的比终点早百分之一个时间刻度开始）。网页用 mediabunny 把每个样本都交给 WebCodecs，编辑表只用来平移时间，不在终点截断，所以网页的期望帧数就是 mediabunny 列出的包数，Chrome 与 WebKit 实际也解出这么多帧（test_6/7/8 为 336/406/599，状态完成，揭示照常运行，`test-results/frame-count/`）；终点之后的帧是屏幕的真实截取，照常保留（见 `docs/TESTING.md`）。原生解码器按编辑表截断：ffmpeg 把这个样本标成丢弃（`D`）、解而不出，AVFoundation 只交出展示时间落在编辑段 `[起点, 起点+时长)` 内的样本（精确比较，所以 test_8 的那一帧它照样交出，ffmpeg 把终点取整到整刻度后则不交出）。因此原生解码（`long_screen::decode`）的 `VideoInfo::frame_count` 是各后端自己会交出的帧数：ffmpeg 数 ffprobe 列出的未标丢弃的包，AVFoundation 用样本游标（`AVSampleCursor`）数落在唯一非空编辑段内的样本，Media Foundation 事先数不出，为 `None`。原生驱动照网页的方式用它核对。于是同一段录屏，网页比原生多分析编辑段终点那一帧（test_6/7 多一帧，test_8 网页与 AVFoundation 相同、比 ffmpeg 多一帧）。
 
@@ -204,6 +204,8 @@ Rust/Wasm 核心（scalar/SIMD128/threads 三种构建，见 §三）、WebGPU �
 - **`ctts` 偏移在两个版本里都按有符号读取**（容器解析已交给 npm 包 mediabunny，它本身就这样读；本项目只在 `src/media/isobmff-probe.ts` 里加了一个轻量探测，专门用来在版本 0 出现负偏移时补上 mediabunny 没有的诊断）。版本 0 的负偏移会推送 `NONSTANDARD_SIGNED_CTTS_V0` 消息，以 `MEDIA_NOTICE` 码、`warning` 级别呈现；这个级别只标记非规范（QuickTime/ReplayKit）编码，不表示文件坏了。
 - **帧转换只做 YUV 矩阵，不做色彩管理。** 把解码帧作为 WebGPU external texture 导入更快（3456×2234 每帧约 1.5 ms），但浏览器会把 BT.709 的传递函数换算到 sRGB，照片中间调整体亮出约 10 级（0 的缩略图与原生帧的平均差从 2.1 变成 10.4），而且这一点亮度差足以改变区域学习与跟踪的结论：c、0-1、b、e 的画布切分都变了。屏幕录像的像素本来就来自 sRGB 屏幕，`gpu-convert.ts` 因此自己上传平面、自己做矩阵。
 - **期望帧数是解码器会交出的帧数，不是容器列出的样本数**（§四）。原生命令行原来用 ffprobe 的 `nb_frames`（容器样本数）作期望，ffmpeg 解码时 test_4 到 test_8 五段录屏全部以 `PASS_FRAME_COUNT_MISMATCH` 结束为部分完成（如 test_6 只处理 335/336 帧），揭示阶段也随之跳过；AVFoundation 则不给期望，真正少了帧也发现不了。网页的期望（mediabunny 的包数）与它交给 WebCodecs 的一致，不要改成按编辑表截断；原生各后端的期望由解码模块（`long_screen::decode`）按自己的截断方式数（`test-results/frame-count/`）。
+- **解码器卡住从流水线开始等帧时算起，不从解码器上一次交帧时算起**（`src/media/source.ts` 的 `hungry`）。流水线在一帧上同步算了超过超时（30 s）才回来要下一帧时，队列是空的，解码器的输出还排在任务队列里没轮到；只看「上一次交帧到现在」会在它能执行之前就报 `DECODER_STALLED`。单测里超时 200 ms、假解码器 2 ms 交帧：每帧算 120 ms 不报，只有一帧算 300 ms 就在第 6 帧报了卡住。现在只有流水线确实在等、而且等了超时那么久都没有帧，才算卡住；解码器真的不交帧时照样报。
+- **HEVC 关键帧交给浏览器前把访问单元分隔符（AUD）移到最前**（`src/media/hevc.ts`）。iPhone 的 HEVC 录屏在 AUD 前面写了一个 SEI，AUD 标志访问单元的开始；Chrome 156 因此把第一个关键帧当成不是关键帧拒收，整段录屏一帧都解不出来（32 段里 17 段是这种录屏）。只移动、不丢字节，已经在最前、没有 AUD、长度越界的包原样交出。
 - **GPU 转换在转换 worker 里做，不在流水线线程上。** 放在流水线线程上时，平面拷贝、纹理上传和回读拷贝都压在关键路径上，f 的扫描与渲染反而比 worker 里的 `copyTo` 慢（2.9 对 2.8 s、4.3 对 3.6 s）；挪进 worker 后是 2.0 s 与 3.2 s。
 
 ### 几何与分层
@@ -500,7 +502,8 @@ PyO3 绑定（`long-screen-py`，cdylib，导入名 `long_screen._native`；依�
 - `source.ts` — `FrameSource` 实现的组装点：demuxer 选择、`FrameConverter` 接入、缓冲区释放；兼容模式的 `CompatibilitySource` 对 HDR 录屏读截图的编码值交给核心换算。TS 外壳：编排 + 浏览器 API。
 - `capture.ts` — `<video>` 当前帧的截图：按页面显示的颜色，或（HDR 录屏）不做颜色转换的编码值。不查 DOM，测试工具包也能用。TS 外壳：浏览器 API。
 - `reader.ts` — `Demuxer`/`Packet` 接口，以及 `BlobReader`：最多 8 个 256KiB 页面的随机访问读取，不调用整段 `arrayBuffer()`；现在只被 `isobmff-probe.ts` 使用（容器本身的读取交给了 mediabunny 自己的 `BlobSource`）。TS 外壳：I/O。
-- `mediabunny-demux.ts` — `MediabunnyDemuxer`：MP4/MOV/fMP4/WebM 解封装，包在 npm 包 mediabunny 的 `Input`/`BlobSource`/`EncodedPacketSink` 之上，只用它的 packet 级 API（不用它的解码 sink，解码仍是本项目自己的 WebCodecs 路径）；把 mediabunny "警告后继续"的几种情形翻译成本项目原有的、冻结的错误文案。TS 外壳：I/O（容器解析）。
+- `mediabunny-demux.ts` — `MediabunnyDemuxer`：MP4/MOV/fMP4/WebM 解封装，包在 npm 包 mediabunny 的 `Input`/`BlobSource`/`EncodedPacketSink` 之上，只用它的 packet 级 API（不用它的解码 sink，解码仍是本项目自己的 WebCodecs 路径）；把 mediabunny "警告后继续"的几种情形翻译成本项目原有的、冻结的错误文案；HEVC 关键帧交给解码器前把访问单元分隔符移到最前（`hevc.ts`）。TS 外壳：I/O（容器解析）。
+- `hevc.ts` — HEVC 包交给浏览器解码器前的整理：`nalLengthSize` 从 hvcC 读 NAL 长度前缀的字节数，`audFirst` 把排在别的 NAL 之后的访问单元分隔符移到最前、其余字节不动。iPhone 的 HEVC 录屏把 SEI 写在分隔符前面，Chrome 156 因此把第一个关键帧当成不是关键帧拒收，整段录屏一帧都解不出来。TS 外壳：I/O（码流整理）。
 - `isobmff-probe.ts` — 一次轻量 box 扫描，只检测 mediabunny 自己不拒绝的几种情形（多重/变速剪辑列表、sample-description 索引 ≠ 1）与 mediabunny 没有对应诊断的版本 0 `ctts` 有符号偏移，以及文件在 `mdat`/`moof` 中途结束（`TRUNCATED_RECORDING` 警告；mediabunny 会不声不响地读到最后一个完整样本为止）；顶层 box 的容错与 mediabunny 一致（解析不了或超出文件末尾的顶层 box 结束扫描而不报错），不比它更严；不重复 mediabunny 的解封装本身。TS 外壳：I/O（容器解析）。
 - `sniff.ts` — 按文件前 512 字节判断所选文件是什么：ISOBMFF（MP4/MOV）与 EBML（WebM/MKV）放行；文本、图片（含 HEIC/AVIF）、PDF、压缩包，以及 AVI/WMV/FLV/MPEG-TS/GIF 等本项目不读的视频格式，由 source-file.ts 直接拒绝并说明原因。认不出的字节只在文件名或类型表明是视频时放行，交给 demuxer 判断。TS 外壳：I/O。
 - `convert.ts` — `VideoFrame` → RGBA 转换的可注入形态（直转/worker 转换/平面转换）与显式释放缓冲池接入。TS 外壳：浏览器 API（WebCodecs）。
