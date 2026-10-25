@@ -276,6 +276,15 @@ export const SCENARIO_NAMES = [
   'hover-card-grow',
   'map-pan-chips',
   'header-lag-collapse',
+  'minimap-thumb',
+  'thumb-beside-page',
+  'thumb-beside-margin',
+  'sticky-toc-fade',
+  'sticky-toc-duty-25',
+  'sticky-toc-duty-31',
+  'sticky-toc-duty-40',
+  'sticky-toc-title',
+  'scroll-back-cards',
 ] as const;
 export type ScenarioName = typeof SCENARIO_NAMES[number];
 /** Deterministic recordings with exact ground truth. Each one isolates a behaviour named in the requirements. */
@@ -1089,6 +1098,32 @@ export function buildScenario(name: ScenarioName | string): Scenario {
         }),
       };
     }
+    case 'scroll-back-cards': {
+      // 1080p cards at factor 4 (`factor4`'s page and settings), down diagonally to x = 400 and back up. Moving back
+      // up, each frame shows new text in the region's top rows where the previous frame showed blank card; those
+      // rows' page partners lie above the region, so only standing still can explain them, and the white pixels beside
+      // the glyph edges matched the previous frame's white exactly. Frames 29 and 34 got a sticky band down to the next
+      // card border, and the 776 pixels of text only they showed were missing from the print.
+      const RW = 1920, RH = 1080, RH_HEADER = 80;
+      const world = makeWorld(2400, 2600, 181, 'cards', 4);
+      const path = linearPath([{ x: 0, y: 0 }, { x: 200, y: 900 }, { x: 400, y: 1500 }, { x: 300, y: 700 }], [14, 12, 12]);
+      return {
+        name,
+        description: '1080p 卡片页、分析因子 4：斜向往下再往回滚，顶端新出现的文字不是吸顶栏。',
+        width: RW,
+        height: RH,
+        background: [251, 250, 246],
+        layers: [{ id: 'body', viewport: { x: 0, y: RH_HEADER, width: RW, height: RH - RH_HEADER }, world, path }],
+        overlays: [fixedBand('header', { x: 0, y: 0, width: RW, height: RH_HEADER }, 823)],
+        frames: frames(path.length),
+        expect: expect({
+          fragments: { body: 0 },
+          factor: 4,
+          diagnostics: { present: ['ANALYSIS_PYRAMID'], absent: ['UNPLACED_FRAGMENT', 'PROCESSING_ERROR'] },
+        }),
+        settings: { analysisSize: 480 },
+      };
+    }
     case 'large-title-collapse': {
       // An iOS large-title navigation bar (new_ip_1): in the first frames of the scroll the large title rides up with the
       // content and is clipped away while the small centred title fades in, and the bar loses 44 px, the content under it
@@ -1236,7 +1271,10 @@ export function buildScenario(name: ScenarioName | string): Scenario {
         // get their band. Frames 6–11 still do not, although the kernel finds the band there with the true page step
         // (on new_ip_8 the same gap is the pose coming through the anchor, which hands sticky_occlusions a zero step);
         // nor do 50–53 and 56, whose header rows have their page partner in the status bar. Measured contaminatedOverlay
-        // 17,304, recoverable 32, provisional 62,342, contaminatedDynamic 92,120 (+64, under its ratchet).
+        // 17,304, recoverable 32, provisional 62,342, contaminatedDynamic 92,120 (+64, under its ratchet). Since a frame
+        // whose still rows lie below rows only the page explains has no band, frame 57 has none either: 640
+        // px of the carousel under the expanding header move from contaminatedDynamic to contaminatedOverlay (17,944, all
+        // but 32 of it unobservable; contaminatedDynamic 91,480), the same pixels, recoverable and provisional unchanged.
         expect: expect({
           fragments: { body: 0 },
           maxContaminatedOverlay: 18170,
@@ -1354,13 +1392,14 @@ export function buildScenario(name: ScenarioName | string): Scenario {
         overlays: [fixedBand('header', { x: 0, y: 0, width: DW, height: CHROME }, 282), tocOverlay],
         frames: frames(n),
         // Measured on main (c65e33e): 39,231 px of the TOC stay on the page canvas, every one of them over page content
-        // seen clean before the TOC arrived (recoverable); 7,774 px are left provisional. Ratchets are those +5 %.
-        // Ideal: contaminatedOverlay 0.
+        // seen clean before the TOC arrived (recoverable); 7,774 px are left provisional. Since a frame whose still rows
+        // lie below rows only the page explains has no sticky band, frames 147 and 149 no longer take the TOC's rows
+        // below scrolling text for a band from the region's top: 37,393 and 6,539. Ratchets are those +5 %. Ideal: contaminatedOverlay 0.
         expect: expect({
           fragments: { body: 0 },
-          maxContaminatedOverlay: 41200,
-          maxContaminatedOverlayRecoverable: 41200,
-          maxProvisional: 8170,
+          maxContaminatedOverlay: 39263,
+          maxContaminatedOverlayRecoverable: 39263,
+          maxProvisional: 6866,
           diagnostics: { present: [], absent: ['UNPLACED_FRAGMENT', 'PROCESSING_ERROR', 'NONFINITE_POSE'] },
         }),
       };
@@ -1492,6 +1531,228 @@ export function buildScenario(name: ScenarioName | string): Scenario {
           limitation: true,
           fragments: { body: 0 },
           diagnostics: { present: [], absent: ['PROCESSING_ERROR', 'NONFINITE_POSE'] },
+        }),
+      };
+    }
+    case 'minimap-thumb':
+    case 'thumb-beside-page':
+    case 'thumb-beside-margin': {
+      // A scrollbar thumb near the window's right edge, 4 px wide, moving 2–3 px a frame while the page scrolls 16: its
+      // columns move in most frames but never with the page. A walk in from the right edge that stops at the first
+      // moving column stops at it, and the blank strip outside it holds no structure, so there is no right band.
+      // - minimap-thumb (new_mac_4, a code editor): inside the thumb a minimap stands still beside the editor pane.
+      //   Ideal: one fixed band holding the minimap and the thumb; the page canvas holds the editor only.
+      // - thumb-beside-page (pub_1): inside the thumb is the page itself, its right part sparse margin notes that
+      //   follow the page. Ideal: no right band; the page canvas holds every column of the page.
+      // - thumb-beside-margin (own_c): inside the thumb a 92 px blank page margin with a resting pointer and a small
+      //   button floating over it. Ideal: no right band either.
+      const THUMB_X = 608, THUMB_W = 4, THUMB_H = 40, PANE = name === 'minimap-thumb' ? 556 : W;
+      const span = 2400, travel = H - HEADER - THUMB_H;
+      const path = linearPath([{ x: 0, y: 0 }, { x: 0, y: 1200 }, { x: 0, y: 1000 }, { x: 0, y: span }], [75, 12, 88]);
+      path.splice(60, 0, ...Array(6).fill(path[60]));
+      const world = new World(PANE, span + H, [251, 250, 246]),
+        random = rng(name === 'minimap-thumb' ? 291 : name === 'thumb-beside-page' ? 292 : 293);
+      const textRight = name === 'minimap-thumb' ? PANE - 4 : name === 'thumb-beside-page' ? 556 : 516;
+      for (let y = 24; y < world.height - 60;) {
+        const roll = random();
+        if (roll < .2) {
+          world.picture({ x: 20, y, width: textRight - 20, height: 90 }, Math.floor(random() * 1e9));
+          y += 104;
+        } else {
+          y += world.paragraph(20, y, textRight - 20, 2 + Math.floor(random() * 4), Math.floor(random() * 1e6)) + 14;
+        }
+        if (name === 'thumb-beside-page' && random() < .25) world.textLine(562, y, 40, Math.floor(random() * 1e6), [90, 94, 90], .8);
+      }
+      const thumb: Overlay = {
+        id: 'thumb',
+        kind: 'dynamic',
+        draw: (frame, index) => {
+          const r = { x: THUMB_X, y: HEADER + Math.round(path[index].y / span * travel), width: THUMB_W, height: THUMB_H };
+          fillRGBA(frame, r, [96, 96, 96]);
+          return [r];
+        },
+      };
+      const overlays: Overlay[] = [fixedBand('header', { x: 0, y: 0, width: W, height: HEADER }, 294), thumb];
+      if (name === 'minimap-thumb') {
+        // The minimap: the code condensed to 2 px bars, standing still (a long file's minimap barely moves).
+        const map = { x: PANE, y: HEADER, width: 44, height: H - HEADER }, mini = new World(map.width, map.height, [238, 238, 242]);
+        for (let y = 4; y < map.height - 4; y += 3) {
+          mini.fill({ x: 4, y, width: 6 + Math.floor(random() * 32), height: 2 }, [112, 118, 136]);
+        }
+        overlays.push({
+          id: 'minimap',
+          kind: 'fixed',
+          draw: (frame) => {
+            for (let y = 0; y < map.height; y++) {
+              frame.data.set(mini.data.subarray(y * map.width * 4, (y + 1) * map.width * 4), ((map.y + y) * frame.width + map.x) * 4);
+            }
+            return [map];
+          },
+        });
+      }
+      if (name === 'thumb-beside-margin') {
+        overlays.push(floatingButton({ x: 556, y: H - 70, width: 36, height: 36 }));
+        overlays.push(
+          cursor((i) => i < 40 ? { x: 560, y: 160 } : i < 50 ? { x: 560 - (i - 40) * 2, y: 160 + (i - 40) * 12 } : { x: 540, y: 280 }),
+        );
+      }
+      return {
+        name,
+        description: name === 'minimap-thumb'
+          ? '代码编辑器：右侧缩略图不动，最外侧滚动条滑块随滚动移动；缩略图与滑块都是屏幕固定界面，不属于页面。'
+          : name === 'thumb-beside-page'
+          ? '滚动条滑块紧贴页面：滑块内侧是跟着页面走的稀疏旁注，不是固定栏。'
+          : '滚动条滑块内侧是空白页边，上面停着鼠标指针和一个浮动按钮，不是固定栏。',
+        width: W,
+        height: H,
+        background: [251, 250, 246],
+        layers: [{ id: 'body', viewport: { x: 0, y: HEADER, width: PANE, height: H - HEADER }, world, path }],
+        overlays,
+        frames: frames(path.length),
+        // Measured on 6947e94 and since a walk may cross a thumb (the same): the thumb's pixels left on the page canvas
+        // beside the page (576, 312 recoverable, the other 264 never seen clean; provisional 136) and in the margin
+        // (480: 348, 132; provisional 56). Ratchets are those +5 % (the unobservable share exactly). On 6947e94 the
+        // strip beyond the editor was frozen as a fixed region of its own, cut at an analysis cell (x 552), whose canvas
+        // held the moving thumb and reported 25 temporal conflicts; the band walk now takes minimap and thumb as a right
+        // band from the minimap's edge (x 556), with none.
+        expect: expect({
+          fragments: { body: 0 },
+          ...(name === 'thumb-beside-page'
+            ? {
+              maxContaminatedOverlay: 605,
+              maxContaminatedOverlayRecoverable: 328,
+              maxContaminatedOverlayUnobservable: 264,
+              maxProvisional: 143,
+            }
+            : name === 'thumb-beside-margin'
+            ? {
+              maxContaminatedOverlay: 504,
+              maxContaminatedOverlayRecoverable: 366,
+              maxContaminatedOverlayUnobservable: 132,
+              maxProvisional: 59,
+            }
+            : {}),
+          diagnostics: { present: [], absent: ['UNPLACED_FRAGMENT', 'PROCESSING_ERROR', 'NONFINITE_POSE'] },
+        }),
+      };
+    }
+    case 'sticky-toc-fade':
+    case 'sticky-toc-duty-25':
+    case 'sticky-toc-duty-31':
+    case 'sticky-toc-duty-40':
+    case 'sticky-toc-title': {
+      // A docs page on a desktop browser (new_mac_3): an article column with a table of contents pinned in the left
+      // margin for part of the recording, in dark grey text (about 130 levels under its pale box), over a margin that is
+      // flat page colour. It appears and disappears several times, fading over 6 frames each way, so it covers its part
+      // of the screen in only some of the frames (31 % on new_mac_3; 25, 31 and 40 % in the duty variants).
+      // - sticky-toc-fade: 31 %, and the scroll pauses while the TOC fades out, so a paused run's last frame has it
+      //   half faded.
+      // - sticky-toc-title: the recording starts without the TOC on a page whose title runs across the TOC's columns;
+      //   until the TOC first appears those title rows are seen only there. Freezing the TOC's block for the whole
+      //   recording cuts the title out of the page canvas (maxMissing stays 0).
+      // Ideal: nothing of the TOC on the page canvas (contaminatedOverlay 0), nothing of the page missing.
+      const DW = 864, DH = 560, CHROME = 56, n = 210;
+      // Ratchets (contaminatedOverlay, all of it recoverable; provisional): see the measurement note below.
+      const measured: Record<string, [number, number]> = {
+        'sticky-toc-fade': [16851, 0],
+        'sticky-toc-duty-25': [3545, 166],
+        'sticky-toc-duty-31': [0, 341],
+        'sticky-toc-duty-40': [0, 223],
+        'sticky-toc-title': [17036, 13],
+      };
+      const duty = name === 'sticky-toc-duty-25' ? .25 : name === 'sticky-toc-duty-40' ? .4 : .31;
+      const title = name === 'sticky-toc-title', paused = name === 'sticky-toc-fade';
+      const world = new World(DW, 4300), random = rng(name === 'sticky-toc-title' ? 311 : 312);
+      let y = 40;
+      if (title) {
+        // The page's title block runs from the left edge across the TOC's columns.
+        world.textLine(24, 40, 620, 3111, [30, 34, 30], 2.4);
+        world.picture({ x: 24, y: 110, width: 780, height: 220 }, 3112);
+        y = 360;
+      }
+      for (; y < 4300 - 80;) {
+        const roll = random();
+        if (roll < .12) {
+          // Margin notes and full-bleed figures keep the left margin page content.
+          world.paragraph(24, y, 200, 3, Math.floor(random() * 1e6), .85);
+          y += world.paragraph(260, y, 560, 3, Math.floor(random() * 1e6)) + 12;
+        } else if (roll < .2) {
+          world.picture({ x: 0, y, width: DW, height: 110 }, Math.floor(random() * 1e9));
+          y += 126;
+        } else if (roll < .35) {
+          const h = 120 + Math.floor(random() * 100);
+          world.picture({ x: 260, y, width: 560, height: Math.min(h, 4300 - y - 8) }, Math.floor(random() * 1e9));
+          y += h + 16;
+        } else {
+          y += world.paragraph(260, y, 560, 2 + Math.floor(random() * 5), Math.floor(random() * 1e6)) + 12;
+        }
+      }
+      // The TOC's schedule: four visits whose plateaus plus half their fades add up to `duty` of the frames; the first
+      // starts at frame 40 when the page title must be seen first, else at 20.
+      const FADE = 6, visits = 4, first = title ? 44 : 20;
+      const plateau = Math.round((duty * n) / visits) - FADE, gap = Math.floor((n - first - visits * (plateau + 2 * FADE)) / visits);
+      const alphaAt: number[] = Array(n).fill(0);
+      for (let v = 0, at = first; v < visits; v++, at += plateau + 2 * FADE + gap) {
+        for (let k = 0; k < FADE; k++) {
+          if (at + k < n) alphaAt[at + k] = (k + 1) / (FADE + 1);
+          if (at + FADE + plateau + k < n) alphaAt[at + FADE + plateau + k] = 1 - (k + 1) / (FADE + 1);
+        }
+        for (let k = 0; k < plateau; k++) if (at + FADE + k < n) alphaAt[at + FADE + k] = 1;
+      }
+      // Pauses: in the fade variant the page stands still for 4 frames from the middle of each fade-out.
+      const steps: number[] = [];
+      for (let i = 0; i < n; i++) {
+        const fadingOut = alphaAt[i] > 0 && alphaAt[i] < 1 && i > 0 && alphaAt[i] < alphaAt[i - 1];
+        steps.push(paused && fadingOut && alphaAt[i] < .6 ? 0 : 17);
+      }
+      const path: Point[] = [];
+      for (let i = 0, at = 0; i < n; i++) {
+        if (i) at += steps[i];
+        path.push({ x: 0, y: Math.min(at, 4300 - (DH - CHROME)) });
+      }
+      const tocRect = { x: 24, y: CHROME + 48, width: 196, height: 300 }, toc = new World(tocRect.width, tocRect.height, [250, 247, 244]);
+      for (let k = 0; k < 13; k++) toc.textLine(14 + (k % 3 ? 12 : 0), 12 + k * 21, 120 + (k * 37) % 50, 3120 + k, [113, 111, 107], .85);
+      const tocOverlay: Overlay = {
+        id: 'toc',
+        kind: 'dynamic',
+        draw: (frame, index) => {
+          const a = alphaAt[index];
+          if (!a) return [];
+          for (let y = 0; y < tocRect.height; y++) {
+            for (let x = 0; x < tocRect.width; x++) {
+              const o = ((tocRect.y + y) * frame.width + tocRect.x + x) * 4, m = (y * tocRect.width + x) * 4;
+              for (let c = 0; c < 3; c++) frame.data[o + c] = Math.round(frame.data[o + c] * (1 - a) + toc.data[m + c] * a);
+            }
+          }
+          return [tocRect];
+        },
+      };
+      return {
+        name,
+        description: title
+          ? '桌面文档页：开头没有目录，页面标题横跨目录所在的列；之后目录多次淡入淡出、只在部分帧里钉在左侧。'
+          : `桌面文档页：左侧目录多次淡入淡出，约 ${Math.round(duty * 100)}% 的帧里钉在屏幕上，下面是平坦的页边${
+            paused ? '；目录淡出时滚动停下' : ''
+          }。`,
+        width: DW,
+        height: DH,
+        background: [251, 250, 246],
+        layers: [{ id: 'body', viewport: { x: 0, y: CHROME, width: DW, height: DH - CHROME }, world, path }],
+        overlays: [fixedBand('header', { x: 0, y: 0, width: DW, height: CHROME }, 313), tocOverlay],
+        frames: frames(n),
+        // Measured on 6947e94: every TOC pixel left on the page canvas sits over page content seen clean elsewhere
+        // (recoverable): fade 16,176, duty 25 % 3,376, 31 % 560, 40 % 0, title 16,328; provisional 96, 158, 420, 308,
+        // 345. The page title is never cut out (missing 0). Since a frame whose still rows lie below rows only the page
+        // explains has no sticky band, the TOC's rows below scrolling text are no longer taken for a band from the top (duty 31 %
+        // frame 175, fade frame 35, title frames 92–98, 138, 140), so the page rows above them are written again:
+        // fade 16,048, duty 25 % 3,376, 31 % 0, 40 % 0, title 16,224; provisional 0, 158, 324, 212, 12. Ratchets are
+        // those +5 %. Ideal: contaminatedOverlay 0.
+        expect: expect({
+          fragments: { body: 0 },
+          maxContaminatedOverlay: measured[name][0],
+          maxContaminatedOverlayRecoverable: measured[name][0],
+          maxProvisional: measured[name][1],
+          diagnostics: { present: [], absent: ['UNPLACED_FRAGMENT', 'PROCESSING_ERROR', 'NONFINITE_POSE'] },
         }),
       };
     }
