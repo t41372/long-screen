@@ -717,7 +717,7 @@ export function buildScenario(name: ScenarioName | string): Scenario {
           maxContaminatedOverlay: 2904,
           maxContaminatedOverlayUnobservable: 1517,
           maxContaminatedOverlayRecoverable: 1311,
-          maxProvisional: 1832,
+          maxProvisional: 1304,
           diagnostics: { present: [], absent: ['UNPLACED_FRAGMENT', 'PROCESSING_ERROR'] },
         }),
       };
@@ -856,26 +856,20 @@ export function buildScenario(name: ScenarioName | string): Scenario {
         kind: 'dynamic',
         draw: (frame, index, time) => index < 30 ? tall.draw(frame, index, time) : short.draw(frame, index, time),
       };
-      // maxInvented ratchets the known-limitation reconstruction: today's measured invented 48,360px (test-results/scenarios-d.json), +~5%.
-      // maxProvisional is back at its default 0: the measured provisionalPixels is 0. The old 42,759 (measured
-      // 40,722) was left over from an earlier engine. The per-frame viewports did not remove it: the 51 frames are
-      // byte-identical to the earlier description with a fixed body viewport and a `collapse` overlay painting the
-      // exposed rows, so the viewports change only what the verifier expects, not what the engine sees.
+      // Issue #1. The learner finds the bar's collapse (rust/long-screen/src/kernels/regions/epochs.rs::band_collapse:
+      // 96 → 48 rows at frame 30) and gives the bar and the page ownership epochs, so every check is exact. Before
+      // epochs the page region kept the bar's rows 18–96 and the first frame wrote the tall bar's lower part into the
+      // page canvas: invented 48,360 px (620 × 78), checked only against a 10% limit.
       return {
         name,
-        description: '地址栏收起：正文可视区在录制中途变大。已知局限，只要求不崩溃、不伪造。',
+        description: '地址栏收起：正文可视区在录制中途变大，栏与页面按时期交接这条带。',
         width: W,
         height: H,
         background: [251, 250, 246],
         layers: [layer],
         overlays: [header],
         frames: frames(path.length),
-        expect: expect({
-          fragments: { body: -1 },
-          limitation: true,
-          maxInvented: 50800,
-          diagnostics: { present: ['TEMPORAL_OR_ALIGNMENT_CONFLICT'], absent: ['PROCESSING_ERROR', 'NONFINITE_POSE'] },
-        }),
+        expect: expect({ fragments: { body: 0 } }),
       };
     }
     case 'chrome-everything': {
@@ -903,7 +897,8 @@ export function buildScenario(name: ScenarioName | string): Scenario {
       // disagreement condemns frame 52 as well, with voting silent for both (a world position entering at
       // the leading edge one frame before the end is off screen in every ring partner that clears Dmin).
       // NONE of the 1,905 sit in analysis cells the voting interior mask (`RegionSlot.interior`, rust/long-screen/src/kernels/voting.rs) excludes from voting.
-      // maxProvisional is the net unhealed flag count at the end: measured 32,151px, +~5%.
+      // maxProvisional bounds the provisional bits left in the final tiles: 2,080 (the render pass alone ends with
+      // 32,151 net flags; the reveal stage replaces most of them).
       // The reveal stage (docs/ARCHITECTURE.md §七) then replaces most of the recoverable residue: measured 1,966px total
       // and 302px recoverable after it; maxContaminatedOverlay and maxContaminatedOverlayRecoverable are those +5%.
       return {
@@ -934,7 +929,7 @@ export function buildScenario(name: ScenarioName | string): Scenario {
           maxContaminatedOverlayUnobservable: 1664,
           maxContaminatedOverlayRecoverable: 317,
           maxContaminatedDynamic: 60436,
-          maxProvisional: 33759,
+          maxProvisional: 2080,
           diagnostics: { present: ['TEMPORAL_OR_ALIGNMENT_CONFLICT'], absent: ['UNPLACED_FRAGMENT', 'PROCESSING_ERROR'] },
         }),
       };
@@ -1178,13 +1173,16 @@ export function buildScenario(name: ScenarioName | string): Scenario {
         frames: frames(n),
         // Measured on main (c65e33e): the collapsing bar is learned as part of the page region (fixed region only the
         // 48 px status bar), so the bar's frames land on top of the print: invented 35,490, mismatched 1,214,
-        // provisional 610; ratchets are those +5 %. Ideal: all 0, and the status bar plus the collapsed bar fixed.
+        // provisional 610 in the render pass; ratchets are those +5 %, except maxProvisional, which bounds the
+        // provisional bits left in the final tiles (510). Ideal: all 0, and the status bar plus the collapsed bar
+        // fixed. That provisional figure is the render pass's own count; maxProvisional bounds the bits left in the
+        // final tiles: 510.
         expect: expect({
           fragments: { body: -1 },
           limitation: true,
           maxInvented: 37300,
           maxMismatched: 1280,
-          maxProvisional: 650,
+          maxProvisional: 510,
           diagnostics: { present: [], absent: ['PROCESSING_ERROR', 'NONFINITE_POSE'] },
         }),
       };
@@ -1275,13 +1273,15 @@ export function buildScenario(name: ScenarioName | string): Scenario {
         // whose still rows lie below rows only the page explains has no band, frame 57 has none either: 640
         // px of the carousel under the expanding header move from contaminatedDynamic to contaminatedOverlay (17,944, all
         // but 32 of it unobservable; contaminatedDynamic 91,480), the same pixels, recoverable and provisional unchanged.
+        // Those provisional figures are the render pass's own count; maxProvisional bounds the bits left in the final
+        // tiles, after the reveal stage: 144.
         expect: expect({
           fragments: { body: 0 },
           maxContaminatedOverlay: 18170,
           maxContaminatedOverlayRecoverable: 34,
           maxContaminatedOverlayUnobservable: 91824,
           maxContaminatedDynamic: 96659,
-          maxProvisional: 65460,
+          maxProvisional: 144,
           diagnostics: { present: [], absent: ['UNPLACED_FRAGMENT', 'PROCESSING_ERROR', 'NONFINITE_POSE'] },
         }),
       };
@@ -1395,11 +1395,12 @@ export function buildScenario(name: ScenarioName | string): Scenario {
         // seen clean before the TOC arrived (recoverable); 7,774 px are left provisional. Since a frame whose still rows
         // lie below rows only the page explains has no sticky band, frames 147 and 149 no longer take the TOC's rows
         // below scrolling text for a band from the region's top: 37,393 and 6,539. Ratchets are those +5 %. Ideal: contaminatedOverlay 0.
+        // The provisional figures are the render pass's own count; maxProvisional bounds the bits left in the final tiles: 816.
         expect: expect({
           fragments: { body: 0 },
           maxContaminatedOverlay: 39263,
           maxContaminatedOverlayRecoverable: 39263,
-          maxProvisional: 6866,
+          maxProvisional: 816,
           diagnostics: { present: [], absent: ['UNPLACED_FRAGMENT', 'PROCESSING_ERROR', 'NONFINITE_POSE'] },
         }),
       };
@@ -1611,7 +1612,8 @@ export function buildScenario(name: ScenarioName | string): Scenario {
         frames: frames(path.length),
         // Measured on 6947e94 and since a walk may cross a thumb (the same): the thumb's pixels left on the page canvas
         // beside the page (576, 312 recoverable, the other 264 never seen clean; provisional 136) and in the margin
-        // (480: 348, 132; provisional 56). Ratchets are those +5 % (the unobservable share exactly). On 6947e94 the
+        // (480: 348, 132; provisional 56). Ratchets are those +5 % (the unobservable share exactly), except maxProvisional,
+        // which bounds the provisional bits left in the final tiles (60 and 28), not the render pass's count. On 6947e94 the
         // strip beyond the editor was frozen as a fixed region of its own, cut at an analysis cell (x 552), whose canvas
         // held the moving thumb and reported 25 temporal conflicts; the band walk now takes minimap and thumb as a right
         // band from the minimap's edge (x 556), with none.
@@ -1622,14 +1624,14 @@ export function buildScenario(name: ScenarioName | string): Scenario {
               maxContaminatedOverlay: 605,
               maxContaminatedOverlayRecoverable: 328,
               maxContaminatedOverlayUnobservable: 264,
-              maxProvisional: 143,
+              maxProvisional: 60,
             }
             : name === 'thumb-beside-margin'
             ? {
               maxContaminatedOverlay: 504,
               maxContaminatedOverlayRecoverable: 366,
               maxContaminatedOverlayUnobservable: 132,
-              maxProvisional: 59,
+              maxProvisional: 28,
             }
             : {}),
           diagnostics: { present: [], absent: ['UNPLACED_FRAGMENT', 'PROCESSING_ERROR', 'NONFINITE_POSE'] },
@@ -1654,11 +1656,11 @@ export function buildScenario(name: ScenarioName | string): Scenario {
       const DW = 864, DH = 560, CHROME = 56, n = 210;
       // Ratchets (contaminatedOverlay, all of it recoverable; provisional): see the measurement note below.
       const measured: Record<string, [number, number]> = {
-        'sticky-toc-fade': [16851, 0],
-        'sticky-toc-duty-25': [3545, 166],
-        'sticky-toc-duty-31': [0, 341],
-        'sticky-toc-duty-40': [0, 223],
-        'sticky-toc-title': [17036, 13],
+        'sticky-toc-fade': [0, 0],
+        'sticky-toc-duty-25': [0, 0],
+        'sticky-toc-duty-31': [0, 0],
+        'sticky-toc-duty-40': [0, 0],
+        'sticky-toc-title': [3343, 0],
       };
       const duty = name === 'sticky-toc-duty-25' ? .25 : name === 'sticky-toc-duty-40' ? .4 : .31;
       const title = name === 'sticky-toc-title', paused = name === 'sticky-toc-fade';
@@ -1745,8 +1747,14 @@ export function buildScenario(name: ScenarioName | string): Scenario {
         // 345. The page title is never cut out (missing 0). Since a frame whose still rows lie below rows only the page
         // explains has no sticky band, the TOC's rows below scrolling text are no longer taken for a band from the top (duty 31 %
         // frame 175, fade frame 35, title frames 92–98, 138, 140), so the page rows above them are written again:
-        // fade 16,048, duty 25 % 3,376, 31 % 0, 40 % 0, title 16,224; provisional 0, 158, 324, 212, 12. Ratchets are
-        // those +5 %. Ideal: contaminatedOverlay 0.
+        // fade 16,048, duty 25 % 3,376, 31 % 0, 40 % 0, title 16,224; provisional 0, 158, 324, 212, 12. Since region
+        // learning names the TOC as a candidate sticky block and each observation whose page motion does not explain it
+        // excludes it (faint fading frames included): 0 everywhere but title 3,184 (the pale box's edge, 1–3 levels off
+        // the page, outside the block's cells); the render pass's provisional flags 0, 150, 372, 380, 0. Duty 31 % and
+        // 40 % rise: the frames that now exclude the TOC (the faintest fading ones; and in 40 %, frames 36, 38, 40, 86
+        // and 87, which come through the anchor while the TOC throws odometry off) no longer heal the render pass's
+        // flags there. Those figures are the render pass's own count; no provisional bit is left in any of these final
+        // tiles, which is what maxProvisional bounds. Ratchets are the measured values +5 %. Ideal: contaminatedOverlay 0.
         expect: expect({
           fragments: { body: 0 },
           maxContaminatedOverlay: measured[name][0],

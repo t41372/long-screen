@@ -22,7 +22,9 @@ mod bands;
 mod cells;
 mod construct;
 mod crops;
+mod epochs;
 mod merge;
+mod sticky;
 #[cfg(test)]
 mod tests;
 
@@ -33,6 +35,10 @@ use cells::{group_and_label, union_find_cells};
 use construct::{apply_cell_granularity, apply_pane_divider, build_regions, expand_bands};
 use crops::{
     assign_native_crops, compute_native_edges, recompute_bounding_boxes, refine_vertical_cut_crops,
+};
+pub use epochs::{
+    apply_collapse, band_collapse, epoch_index, epoch_starts, exclusions_at, extra_exclusions,
+    Collapse, RegionEpoch,
 };
 use merge::{cleanup_sticky_headers, finalize, freeze_stationary_regions, merge_small_regions};
 
@@ -106,6 +112,12 @@ pub struct RegionOut {
     /// cells touch more than one band keeps only the LAST band `expand_bands` visits (1, 2, 3, then 4) —
     /// reproduced here, not "fixed", because `native_crops` reads it the same way.
     pub band_side: Option<u8>,
+    /// Ownership changes over the recording ([`RegionEpoch`]); empty for a region that owns the same pixels
+    /// throughout.
+    pub epochs: Vec<RegionEpoch>,
+    /// Candidate sticky blocks of a moving region, native pixels (`sticky::sticky_blocks`): blocks that stand still
+    /// for part of the recording, which the solve pass occludes in the frames whose page motion does not explain them.
+    pub sticky: Vec<Rect>,
 }
 
 #[inline]
@@ -305,5 +317,20 @@ pub fn finish(
         reference,
         factor as f64,
     );
-    finalize(regions, &valid, edges.content)
+    let mut regions = finalize(regions, &valid, edges.content);
+    // Sticky blocks read the vote accumulators the row votes come with; without them (the change-only learner the
+    // frozen oracle mirrors) there are none.
+    if input.row_fixed.is_some() {
+        for r in regions.iter_mut() {
+            r.sticky = sticky::sticky_blocks(
+                r,
+                (input.pixel_fixed, input.pixel_moving),
+                width,
+                height,
+                input.informative_frames,
+                factor as f64,
+            );
+        }
+    }
+    regions
 }
