@@ -284,6 +284,8 @@ export interface Scenario {
   settings?: Partial<Settings>;
 }
 export interface Expectations {
+  /** Native-width rows of the framed print that must equal one independently rendered source observation exactly. */
+  framedBands?: { edge: 'top' | 'bottom'; height: number; frame: number }[];
   /** Expected number of unplaced fragments per layer id (0 = one continuous canvas). */
   fragments: Record<string, number>;
   diagnostics: { present: string[]; absent: string[] };

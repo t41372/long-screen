@@ -407,6 +407,7 @@ struct BlockAgg {
 /// Evidence fold (`buildFramedCanvas`'s pass 2) for one output tile against up to four overlapping source
 /// tiles: copies covered source pixels into the tile (healing provisional bits, carrying coverage), then
 /// folds each touched 16×16 block's quality/score/owner/conflicts/frozen into the destination block.
+/// Returns the extent of output rows written from source tiles, for the final band provenance.
 #[allow(clippy::too_many_arguments)]
 pub fn fold_evidence(
     out: &mut OutputTile<'_>,
@@ -415,17 +416,18 @@ pub fn fold_evidence(
     source_bounds_y: f64,
     bounds: Rect,
     sources: &[SourceTile<'_>],
-) {
+) -> Option<std::ops::Range<usize>> {
     const QUALITY_BLOCK: i64 = 16;
     let size = out.size as i64;
     let overlap = intersect(bounds, layout.content);
     if overlap.width <= 0.0 || overlap.height <= 0.0 {
-        return;
+        return None;
     }
     let wx = js_floor(source_bounds_x + overlap.x - layout.content.x) as i64;
     let wy = js_floor(source_bounds_y + overlap.y - layout.content.y) as i64;
     let mut evidence: std::collections::HashMap<i64, BlockAgg> = std::collections::HashMap::new();
     let blocks_per_row = size / QUALITY_BLOCK;
+    let mut page_rows = None;
     for t in sources {
         let part = intersect(
             Rect {
@@ -454,12 +456,19 @@ pub fn fold_evidence(
             let dy = (overlap.y - bounds.y) as i64 + y - wy;
             let dx = (overlap.x - bounds.x) as i64 + px - wx;
             let from = (y - t.sy * size) * size + px - t.sx * size;
+            let mut page_supplied_row = false;
             for x in 0..pw {
                 let source_pixel = (from + x) as usize;
                 let destination_pixel = (dy * size + dx + x) as usize;
-                out.pixels[destination_pixel * 4..destination_pixel * 4 + 4]
-                    .copy_from_slice(&t.pixels[source_pixel * 4..source_pixel * 4 + 4]);
-                if bit(t.coverage, source_pixel) {
+                let covered = bit(t.coverage, source_pixel);
+                // An epoch-specific reference band may already cover an unobserved
+                // part of the static pane. Preserve it underneath real page observations.
+                if covered || out.pixels[destination_pixel * 4 + 3] == 0 {
+                    page_supplied_row = true;
+                    out.pixels[destination_pixel * 4..destination_pixel * 4 + 4]
+                        .copy_from_slice(&t.pixels[source_pixel * 4..source_pixel * 4 + 4]);
+                }
+                if covered {
                     set_bit(out.coverage, destination_pixel);
                     let sbx = (source_pixel as i64 % size) / QUALITY_BLOCK;
                     let sby = (source_pixel as i64 / size) / QUALITY_BLOCK;
@@ -500,6 +509,12 @@ pub fn fold_evidence(
                     set_bit(out.provisional, destination_pixel);
                 }
             }
+            if page_supplied_row {
+                let row = (bounds.y as i64 + dy) as usize;
+                let span = page_rows.get_or_insert(row..row + 1);
+                span.start = span.start.min(row);
+                span.end = span.end.max(row + 1);
+            }
         }
     }
     for (q, agg) in evidence {
@@ -514,6 +529,7 @@ pub fn fold_evidence(
             _ => 0,
         };
     }
+    page_rows
 }
 
 #[cfg(test)]

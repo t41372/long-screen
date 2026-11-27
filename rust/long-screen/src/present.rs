@@ -68,6 +68,7 @@ fn build_framed(ctx: &mut Ctx, source: &Obj, started: Instant) -> Result<Option<
         ctx.tiles.size,
         DEFAULT_MAX_TILES,
     );
+    let mut band_sources = [None; 2];
     let run = ctx.key("");
     loop {
         let now = started.elapsed().as_secs_f64() * 1000.0;
@@ -76,8 +77,10 @@ fn build_framed(ctx: &mut Ctx, source: &Obj, started: Instant) -> Result<Option<
             .map_err(|e| format!("{e:?}"))?;
         match step {
             FramingStep::NeedReference => {
+                let mut initial_sources = [0u32; 2];
                 let reference = match ctx.get("frame-reference") {
                     Some(Js::Obj(r)) => {
+                        initial_sources = [r.num("topFrame") as u32, r.num("bottomFrame") as u32];
                         let image = r
                             .get("image")
                             .and_then(Js::bytes)
@@ -92,7 +95,42 @@ fn build_framed(ctx: &mut Ctx, source: &Obj, started: Instant) -> Result<Option<
                     }
                     _ => None,
                 };
+                let available = reference.is_some();
                 session.reference(reference).map_err(|e| format!("{e:?}"))?;
+                if available {
+                    for edge in crate::engine::framing::edges::EDGES {
+                        let Some(Js::Obj(b)) = ctx.get(&format!("frame-band/{id}/{}", edge.name()))
+                        else {
+                            continue;
+                        };
+                        let rows = b.num("height") as usize;
+                        let rgba = match b.get("image").and_then(Js::bytes) {
+                            Some(png) => decode_png(png)?.2,
+                            None => Vec::new(),
+                        };
+                        let initial_rows =
+                            b.get("initialHeight").map_or(rows, |v| v.num() as usize);
+                        let settled = b.get("settledAt").and_then(|v| v.as_obj());
+                        let settled_at = settled.map(|o| (o.num("x") as i64, o.num("y") as i64));
+                        let page_end = settled
+                            .and_then(|o| o.get("end"))
+                            .is_some_and(|v| matches!(v, Js::Bool(true)));
+                        let used = session
+                            .band(edge, rows, initial_rows, rgba, settled_at, page_end)
+                            .map_err(|e| format!("{e:?}"))?;
+                        let rows = if used { rows } else { initial_rows };
+                        if rows == 0 {
+                            continue;
+                        }
+                        let pose_frame = if used { b.num("frame") as u32 } else { 0 };
+                        let frame = if pose_frame == 0 {
+                            initial_sources[edge as usize]
+                        } else {
+                            pose_frame
+                        };
+                        band_sources[edge as usize] = Some((frame, pose_frame));
+                    }
+                }
             }
             FramingStep::NeedIndex => {
                 for k in ctx.keys(&format!("tile-index/{id}/0/")) {
@@ -138,6 +176,25 @@ fn build_framed(ctx: &mut Ctx, source: &Obj, started: Instant) -> Result<Option<
                 return Ok(None);
             }
             FramingStep::Done(Outcome::Framed(framed)) => {
+                let mut bands = Obj::new();
+                for edge in crate::engine::framing::edges::EDGES {
+                    let side = edge as usize;
+                    if let Some((frame, pose_frame)) = band_sources[side] {
+                        let height = framed.band_rows[side];
+                        if height > 0 {
+                            bands.set(
+                                edge.name(),
+                                Obj::new()
+                                    .with("frame", frame)
+                                    .with("height", height)
+                                    .with_opt(
+                                        "poseFrame",
+                                        (pose_frame != frame).then_some(pose_frame),
+                                    ),
+                            );
+                        }
+                    }
+                }
                 let mut meta = source.clone();
                 let name = format!("{} · 保留外框", source.str("name").unwrap_or_default());
                 meta.set("id", framed.id.as_str());
@@ -175,6 +232,7 @@ fn build_framed(ctx: &mut Ctx, source: &Obj, started: Instant) -> Result<Option<
                         .with("sourceCanvas", id.as_str())
                         .with("sourceRegion", rect(framed.source_region))
                         .with("referenceFrame", framed.reference_frame)
+                        .with_opt("bands",(!bands.0.is_empty()).then_some(bands))
                         .with("offset", Obj::new().with("x", framed.offset_x).with("y", framed.offset_y))
                         .with(
                             "extension",

@@ -116,6 +116,59 @@ pub fn page_edges(track: &[Pose], width: i64, height: i64) -> Edges {
     }
 }
 
+/// Preferred vertical observations for presentation. A settled page edge already
+/// found by the overscroll solver takes precedence. An interrupted spring can
+/// stop briefly *outside* a previously held position, then be dragged back past
+/// it before the solver sees its final converging steps. This extra evidence is
+/// for choosing a photograph of the chrome only; it cannot crop page content.
+pub fn band_edges(track: &[Pose], height: i64, page: Edges) -> [Option<i64>; 2] {
+    [(-1, page.top), (1, page.bottom)]
+        .map(|(sign, known)| known.or_else(|| interrupted_band_return(track, height, sign)))
+}
+
+fn interrupted_band_return(track: &[Pose], height: i64, sign: i64) -> Option<i64> {
+    let outward = |p: &Pose| sign * p.y;
+    let tip = track.iter().map(outward).max()?;
+    let mut rests = BTreeMap::<i64, u32>::new();
+    for w in track.windows(2) {
+        if joined(w[0].frame, w[1].frame) && (w[0].x, w[0].y) == (w[1].x, w[1].y) {
+            *rests.entry(outward(&w[1])).or_default() += 1;
+        }
+    }
+    let tip_rest: u32 = rests.range(tip - NEAR..=tip).map(|(_, n)| n).sum();
+    if tip_rest >= HEAVY_REST {
+        return None;
+    }
+    if height * CAP_NUM / CAP_DEN <= NEAR {
+        return None;
+    }
+    let (&rest, _) = rests
+        .range(tip - height * CAP_NUM / CAP_DEN..tip - NEAR)
+        .filter(|(_, &n)| n >= HEAVY_REST)
+        .max_by_key(|&(&u, &n)| (n, u))?;
+    // Require a continuous excursion from the page side, a short inward
+    // recovery that pauses outside the rest, and a subsequent re-entry.
+    let interrupted = track
+        .chunk_by(|a, b| joined(a.frame, b.frame))
+        .any(|motion| {
+            let on_page = |p: &Pose| outward(p) <= rest;
+            let Some(first) = motion.iter().position(on_page) else {
+                return false;
+            };
+            let last = motion.iter().rposition(on_page).unwrap();
+            motion[first..=last].split(on_page).any(|excursion| {
+                let Some(peak) = excursion.iter().rposition(|p| outward(p) == tip) else {
+                    return false;
+                };
+                excursion[peak..]
+                    .windows(2)
+                    .skip_while(|w| !(1..=CONVERGE).contains(&(outward(&w[0]) - outward(&w[1]))))
+                    .any(|w| (w[0].x, w[0].y) == (w[1].x, w[1].y))
+            })
+        });
+    interrupted.then_some(sign * rest)
+}
+
 /// Rule 5 of [`page_edges`]: the page stood still past `edge` (more than [`NEAR`] out) [`HEAVY_REST`] times more
 /// often than at it (within [`NEAR`]). `stops` are the outward coordinates of the frames it stood still at.
 fn stays_past(stops: &[i64], edge: i64) -> bool {

@@ -4,6 +4,10 @@
 
 `manifest.json` 保存项目、设置、媒体尺寸 / 名称 / 字节数、各画布原生坐标边界。每个独立画布有自己的坐标原点；fragment 之间没有声明空间邻接关系。bounds 是外接矩形，不是“全部被观察”的保证。
 
+呈现画布可带 `presentation.bands`。其中 `top`、`bottom` 分别记录 `height`（原生行数）和实际像素来源 `frame`（从 0 起）；若初始横栏用一次完整观察去掉瞬态，`poseFrame: 0` 另记对应的起始位姿。没有这些字段的旧结果沿用原参照帧。内部 `frame-band/<canvas>/<edge>` 行缓存候选帧号和栏高；若与初始栏高不同，另存 `initialHeight`。在确认的停留边界上，`settledAt` 记录该帧的原生画布位姿，用来验证栏与正文是否重叠；若这一边界是从页面回弹读出的页面尽头，另带 `end: true`，呈现画布止于这次停留的视图，越过它的画布行（只在页面被拉过尽头时看到）由栏覆盖。没有 `end` 的旧缓存仍按逐像素重叠验证。条带图像可多带靠正文的一行，用来检验它与两侧既有界面能否接上，该行不计入栏高。没有这行的旧缓存沿用当时的选择。若接缝不连续，最终 `presentation.bands` 记录实际沿用的初始来源和栏高。ZIP 直接保存已合成的画布瓦片。
+
+内部 `frame-reference` 行保存初始参照的 `frame`（从 0 起）和 PNG `image`。若一次完整观察证实了初始横栏去除瞬态后的外观，可选的 `topFrame`、`bottomFrame` 分别记录该侧实际采用的帧号。缺省时使用参照帧本身。呈现画布只声明合成后仍由选定观察提供的连续外缘行；移动页覆盖的行不计入 `presentation.bands` 的高度。
+
 瓦片 PNG 现在由 Rust 核心里的 `png` crate（`=0.18.1`，及其传递依赖 fdeflate/flate2/miniz_oxide/crc32fast）编码，取代了此前手写的 Sub filter + 浏览器 `CompressionStream` + 手写 JS CRC32 表。这只改变编码器实现，PNG 字节流本身仍是标准、可被任意 PNG 阅读器打开；换编码器之后新写出的瓦片字节可能与旧版本不同（比如 filter 选择的启发式），但解码出的像素完全相同——比较两次运行是否等价时用 `--pixels`（`deno task fingerprint`）或 `--verify-tiles`（`benchmark-pipeline.ts`）的解码像素哈希，不要直接比较 PNG 字节。
 
 ```text

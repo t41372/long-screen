@@ -30,6 +30,7 @@ export interface RenderSessionConfig {
   noise: number;
   regions: RenderRegionInput[];
   attachments: Attachment[];
+  framing?: boolean;
 }
 /** One region's verdict in a `consistency/<frame>` row (see `pipeline/consistency.ts`'s `ConsistencyVote`). */
 interface VoteRow {
@@ -246,7 +247,33 @@ export class RenderSessionHandle {
   cancel(compositor: CompositorHandle): void {
     this.exports.ls_render_cancel(this.handle, compositor.handle);
   }
-  /** After the last frame: whether the session has a finishing job to step like a frame (`begin_finish`). */
+  /** Pixel source of a corroborated whole-band repair at the starting pose. */
+  initialBandSource(bottom: boolean): number {
+    return this.core.check(this.exports.ls_render_initial_band_source(this.handle, bottom ? 1 : 0), 'initialBandSource');
+  }
+  /** Completed band snapshots to persist at canvas switches or at the end of render. */
+  takeBands(finish: boolean) {
+    const n = this.exports.ls_render_bands(this.handle, finish ? 1 : 0);
+    if (!n) return [];
+    const r = this.result(n, 'renderBands');
+    const bands: {
+      canvas: string;
+      edge: 'top' | 'bottom';
+      frame: number;
+      height: number;
+      initialHeight: number;
+      settledAt?: { x: number; y: number; end?: true };
+      rgba: Uint8Array<ArrayBuffer>;
+    }[] = [];
+    while (!r.done) {
+      const canvas = r.str(), edge = r.u8() === 0 ? 'top' : 'bottom';
+      const frame = r.u32(), height = r.u32(), initialHeight = r.u32();
+      const settledAt = r.bool() ? { x: r.f64(), y: r.f64(), ...(r.bool() && { end: true as const }) } : undefined;
+      bands.push({ canvas, edge, frame, height, initialHeight, settledAt, rgba: r.blob() });
+    }
+    return bands;
+  }
+  /** After the last frame: whether fixed regions have a finishing job. */
   beginFinish(): boolean {
     return this.core.check(this.exports.ls_render_begin_finish(this.handle), 'renderBeginFinish') === 1;
   }
@@ -290,6 +317,7 @@ export function renderSession(core: Core, exports: CoreExports, config: RenderSe
   }
   w.u32(config.attachments.length);
   for (const a of config.attachments) w.str(a.id).str(a.target).f64(a.dx).f64(a.dy).f64(a.frame).f64(a.confidence).str(a.node);
+  w.bool(!!config.framing);
   const [ptr, len] = w.place(core);
   return new RenderSessionHandle(core, exports, core.check(exports.ls_render_new(ptr, len), 'renderNew'));
 }

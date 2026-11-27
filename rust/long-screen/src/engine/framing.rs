@@ -17,6 +17,10 @@
 //! session takes the output tile first, then the source tiles under it, row by row, each touched in the cache or
 //! asked for, so the cache sees the same sequence of uses as it always has.
 
+pub mod edges;
+mod overlap;
+use overlap::Overlap;
+
 use crate::engine::diagnostic::{Diagnostic, Severity};
 use crate::engine::tiles::{count_covered, Tile, TileCache, TileKey};
 use crate::kernels::framing::{
@@ -60,6 +64,8 @@ pub struct FramedCanvas {
     /// The pane of the reference frame the content was seen through.
     pub source_region: Rect,
     pub reference_frame: u32,
+    /// Contiguous native rows at each edge still supplied by its selected observation after the page fold.
+    pub band_rows: [usize; 2],
     /// Where the source canvas's origin lands on the framed canvas.
     pub offset_x: f64,
     pub offset_y: f64,
@@ -134,6 +140,7 @@ enum Phase {
     Plan,
     /// [`Step::NeedIndex`] was returned.
     AwaitIndex,
+    CheckOverlap,
     Tiles,
     /// No reference frame: the next step reports [`Outcome::Unframed`].
     Unframed,
@@ -190,6 +197,11 @@ pub struct FramingSession {
     phase: Phase,
     reference: Option<Reference>,
     layout: Option<Layout>,
+    chrome: Option<Layout>,
+    band_rows: [usize; 2],
+    band_pixels: [Vec<u8>; 2],
+    overlaps: [Option<Overlap>; 2],
+    verified_depth: [usize; 2],
     existing: Vec<(i32, i32)>,
     existing_set: HashSet<(i32, i32)>,
     candidates: Vec<(i64, i64)>,
@@ -245,6 +257,58 @@ fn any_opaque(pixels: &[u8]) -> bool {
     pixels.chunks_exact(4).any(|p| p[3] != 0)
 }
 
+/// A cut only changes a side panel when the observations differ on *both*
+/// sides of its boundary. A thin detail may cross it; a wider connected change
+/// (or a panel different across its entire width) can split one fixed control.
+fn joins_side_chrome(
+    r: &Reference,
+    pane: Rect,
+    edge: edges::Edge,
+    rows: usize,
+    strip: &[u8],
+) -> bool {
+    let stride = r.width * 4;
+    let first = edge.start(r.height, rows + 1);
+    let pair = match edge {
+        edges::Edge::Top => rows - 1,
+        edges::Edge::Bottom => 0,
+    };
+    let last_x = |x: f64| x.clamp(0., r.width as f64) as usize;
+    let next_y = if edge == edges::Edge::Top {
+        rows
+    } else {
+        first
+    };
+    let sides = if (pane.y..pane.y + pane.height).contains(&(next_y as f64)) {
+        [0..last_x(pane.x), last_x(pane.x + pane.width)..r.width]
+    } else {
+        // A fixed row between the strip and the pane abuts the whole width.
+        [0..r.width, 0..0]
+    };
+    sides.into_iter().all(|side| {
+        let limit = side.len().min(crate::kernels::overscroll::PINNED_RUN + 1);
+        let mut run = 0;
+        for x in side {
+            let differs = |y: usize| {
+                let p = (pair + y) * stride + 4 * x;
+                (0..3).any(|c| {
+                    strip[p + c].abs_diff(r.rgba[first * stride + p + c])
+                        > crate::kernels::framing::BACKGROUND_TOLERANCE
+                })
+            };
+            if differs(0) && differs(1) {
+                run += 1;
+                if run >= limit {
+                    return false;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        true
+    })
+}
+
 impl FramingSession {
     /// A session framing `source`, seen through `pane` of the reference frame (the region rectangle intersected with its crop), with
     /// `ignore` regions left out of the chrome, over the cache's `size`-pixel tiles.
@@ -264,6 +328,11 @@ impl FramingSession {
             phase: Phase::Start,
             reference: None,
             layout: None,
+            chrome: None,
+            band_rows: [0; 2],
+            band_pixels: Default::default(),
+            overlaps: Default::default(),
+            verified_depth: [0; 2],
             existing: Vec::new(),
             existing_set: HashSet::new(),
             candidates: Vec::new(),
@@ -297,6 +366,51 @@ impl FramingSession {
         };
         self.reference = reference;
         Ok(())
+    }
+
+    /// Select the observed strip if it joins the reference at both side panels.
+    /// On rejection the native pixels and epoch extent both come from the initial
+    /// view. Older stored strips have no adjoining row and retain their old meaning.
+    pub fn band(
+        &mut self,
+        edge: edges::Edge,
+        rows: usize,
+        initial_rows: usize,
+        pixels: Vec<u8>,
+        settled_at: Option<(i64, i64)>,
+        page_end: bool,
+    ) -> Result<bool, FramingError> {
+        if !matches!(self.phase, Phase::Plan) {
+            return Err(FramingError::Unexpected);
+        }
+        let r = self.reference.as_ref().ok_or(FramingError::BadReference)?;
+        let stride = r.width * 4;
+        if rows > r.height || initial_rows > r.height {
+            return Err(FramingError::BadReference);
+        }
+        let guarded = rows > 0 && rows < r.height && pixels.len() == (rows + 1) * stride;
+        if !guarded && !pixels.is_empty() && pixels.len() != rows * stride {
+            return Err(FramingError::BadReference);
+        }
+        let usable = !guarded || joins_side_chrome(r, self.pane, edge, rows, &pixels);
+        self.band_rows[edge as usize] = if usable { rows } else { initial_rows };
+        let settled = settled_at.filter(|_| usable && rows > 0);
+        let (bounds, pane, height) = (self.source.bounds, self.pane, r.height);
+        if page_end {
+            // Where the page ends, the bar photographed at rest covers every row past the settled view: those rows
+            // were seen only while the page was pulled past its end, at whatever phase a springing page had then.
+            self.overlaps[edge as usize] = None;
+            if let Some(depth) = settled
+                .and_then(|pose| overlap::past_the_end(edge, pose, bounds, pane, height, rows))
+            {
+                self.verified_depth[edge as usize] = depth;
+            }
+        } else {
+            self.overlaps[edge as usize] = settled
+                .and_then(|pose| Overlap::new(edge, pose, bounds, pane, height, rows, self.size));
+        }
+        self.band_pixels[edge as usize] = if usable { pixels } else { Vec::new() };
+        Ok(usable)
     }
 
     /// One stored level-0 tile-index row of the source canvas, in the order the store holds them.
@@ -354,7 +468,7 @@ impl FramingSession {
     /// Plans the perimeter: every tile not wholly inside the content rect. The complement of the tiles fully inside
     /// is a ring of chrome and background tiles; a content rect whose edges cut through a tile puts that tile here.
     fn plan_perimeter(&mut self) -> bool {
-        let layout = *self.layout.as_ref().unwrap();
+        let layout = *self.chrome.as_ref().unwrap();
         let (cols, rows) = self.grid();
         let size = self.size as f64;
         let content = layout.content;
@@ -468,6 +582,86 @@ impl FramingSession {
         Ok(None)
     }
 
+    fn layout_for_source(&mut self) {
+        let r = self.reference.as_ref().unwrap();
+        let (w, h, pane) = (r.width as f64, r.height as f64, self.pane);
+        self.layout = Some(frame_layout(
+            w,
+            h,
+            pane,
+            self.source.bounds.width,
+            self.source.bounds.height,
+        ));
+        // Paint the selected epoch's chrome behind any observed content.
+        // Moving pixels retain their original mapping and win in the evidence fold.
+        let mut chrome = self.layout.unwrap();
+        let top = (self.band_rows[0] as f64 - pane.y).clamp(0., pane.height);
+        let bottom =
+            (pane.y + pane.height - (h - self.band_rows[1] as f64)).clamp(0., pane.height - top);
+        for rect in [&mut chrome.pane, &mut chrome.content] {
+            rect.y += top;
+            rect.height -= top + bottom;
+        }
+        self.chrome = Some(chrome);
+    }
+
+    fn check_overlap(&mut self, cache: &mut TileCache) -> Result<Option<Step>, FramingError> {
+        let r = self.reference.as_ref().unwrap();
+        let stride = r.width * 4;
+        for edge in edges::EDGES {
+            let side = edge as usize;
+            let Some(check) = &mut self.overlaps[side] else {
+                continue;
+            };
+            while let Some((tx, ty)) = check.next() {
+                if !self.existing_set.contains(&(tx, ty)) {
+                    break;
+                }
+                let key = TileKey::new(&self.source.id, 0, tx, ty);
+                let id = if check.waiting {
+                    check.waiting = false;
+                    cache.id_of(&key).ok_or(FramingError::NotProvided)?
+                } else if let Some(id) = cache.touch(&key) {
+                    id
+                } else {
+                    check.waiting = true;
+                    return Ok(Some(Step::NeedTile(key)));
+                };
+                let rows = self.band_rows[side];
+                let pixels = &self.band_pixels[side];
+                let strip = if pixels.is_empty() {
+                    let at = edge.start(r.height, rows) * stride;
+                    &r.rgba[at..at + rows * stride]
+                } else {
+                    let at = edge.start(pixels.len() / stride, rows) * stride;
+                    &pixels[at..at + rows * stride]
+                };
+                if !check.matches(cache.get(id).unwrap(), self.size, strip, r.width) {
+                    self.overlaps[side] = None;
+                    break;
+                }
+            }
+            if let Some(check) = self.overlaps[side].take() {
+                if check.next().is_none() && check.structured {
+                    self.verified_depth[side] = check.depth();
+                }
+            }
+        }
+        let [top, bottom] = self.verified_depth;
+        if top + bottom > 0 && self.source.bounds.height - (top + bottom) as f64 >= self.pane.height
+        {
+            self.source.bounds.y += top as f64;
+            self.source.bounds.height -= (top + bottom) as f64;
+            self.layout_for_source();
+            self.candidates.clear();
+            self.candidate_set.clear();
+            if !self.plan_perimeter() {
+                return Ok(Some(self.skipped()));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn step(&mut self, cache: &mut TileCache, now: f64) -> Result<Step, FramingError> {
         match self.phase {
             Phase::Start => {
@@ -486,36 +680,55 @@ impl FramingSession {
                 let reference = self.reference.as_ref().unwrap();
                 let (w, h) = (reference.width as f64, reference.height as f64);
                 let pane = self.pane;
-                if pane.x == 0.0 && pane.y == 0.0 && pane.width == w && pane.height == h {
+                if self.band_rows == [0; 2]
+                    && pane.x == 0.0
+                    && pane.y == 0.0
+                    && pane.width == w
+                    && pane.height == h
+                {
                     self.phase = Phase::Done;
                     return Ok(Step::Done(Outcome::Unframed));
                 }
-                self.layout = Some(frame_layout(
-                    w,
-                    h,
-                    pane,
-                    self.source.bounds.width,
-                    self.source.bounds.height,
-                ));
+                self.layout_for_source();
                 if !self.plan_perimeter() {
                     return Ok(self.skipped());
                 }
                 self.phase = Phase::AwaitIndex;
                 Ok(Step::NeedIndex)
             }
-            Phase::AwaitIndex => {
+            Phase::AwaitIndex | Phase::CheckOverlap => {
+                self.phase = Phase::CheckOverlap;
+                if let Some(step) = self.check_overlap(cache)? {
+                    return Ok(step);
+                }
                 if !self.plan_sources() {
                     return Ok(self.skipped());
                 }
                 let layout = *self.layout.as_ref().unwrap();
-                let r = self.reference.as_ref().unwrap();
-                self.backgrounds = backgrounds(&r.rgba, r.width, r.height, layout.pane);
+                let r = self.reference.as_mut().unwrap();
+                // Unobserved extension gets its support and its continuation from
+                // one intact window. A cap supplies only its observed native pixels.
+                self.backgrounds =
+                    backgrounds(&r.rgba, r.width, r.height, self.chrome.unwrap().pane);
+                let stride = r.width * 4;
+                for edge in edges::EDGES {
+                    let pixels = std::mem::take(&mut self.band_pixels[edge as usize]);
+                    if !pixels.is_empty() {
+                        let rows = self.band_rows[edge as usize];
+                        let from = edge.start(pixels.len() / stride, rows) * stride;
+                        let to = edge.start(r.height, rows) * stride;
+                        r.rgba[to..to + rows * stride]
+                            .copy_from_slice(&pixels[from..from + rows * stride]);
+                    }
+                }
+                let reference_frame = r.frame;
                 self.framed = Some(FramedCanvas {
                     id: self.framed_id(),
                     width: layout.width,
                     height: layout.height,
                     source_region: layout.pane,
-                    reference_frame: r.frame,
+                    reference_frame,
+                    band_rows: self.band_rows,
                     offset_x: layout.content.x - self.source.bounds.x,
                     offset_y: layout.content.y - self.source.bounds.y,
                     tile_count: 0,
@@ -564,7 +777,7 @@ impl FramingSession {
             let work = self.work.as_mut().unwrap();
             work.output = Some(id);
             let (layout, r) = (
-                self.layout.as_ref().unwrap(),
+                self.chrome.as_ref().unwrap(),
                 self.reference.as_ref().unwrap(),
             );
             paint_tile(
@@ -625,7 +838,14 @@ impl FramingSession {
                     Some(t) => output_of(t, size),
                     None => planes.output(size),
                 };
-                fold_evidence(&mut out, &layout, bx, by, work.bounds, &sources);
+                if let Some(page_rows) =
+                    fold_evidence(&mut out, &layout, bx, by, work.bounds, &sources)
+                {
+                    let framed = self.framed.as_mut().unwrap();
+                    framed.band_rows[0] = framed.band_rows[0].min(page_rows.start);
+                    framed.band_rows[1] =
+                        framed.band_rows[1].min(framed.height as usize - page_rows.end);
+                }
             }
             if detached.is_none() {
                 planes.swap(cache.get_mut(output).unwrap());
@@ -829,6 +1049,229 @@ mod tests {
 
     fn src(x: i32, y: i32) -> TileKey {
         TileKey::new("src", 0, x, y)
+    }
+
+    #[test]
+    fn a_settled_strip_joins_a_matching_page_overhang_only_once() {
+        #[derive(PartialEq)]
+        enum Page {
+            Duplicate,
+            Distinct,
+            Sparse,
+            Alpha,
+            Flat,
+        }
+        fn framed_height(page: Page) -> f64 {
+            let mut c = source();
+            c.bounds = rect(0., 0., 32., 56.);
+            let mut s = session(c, rect(0., 0., 32., 24.), 80);
+            let mut cache = TileCache::new(S, 128.).unwrap();
+            s.step(&mut cache, 0.).unwrap();
+            s.reference(Some(Reference {
+                frame: 0,
+                width: 32,
+                height: 32,
+                rgba: vec![255; 32 * 32 * 4],
+            }))
+            .unwrap();
+            let mut strip = vec![255; 32 * 8 * 4];
+            for (i, p) in strip.chunks_exact_mut(4).enumerate() {
+                if page != Page::Flat && i % 8 < 4 {
+                    p[..3].fill(50);
+                }
+            }
+            // Page at y=28: the settled footer starts at world y=52. Four rows of it
+            // already got into the moving canvas when the whole window bounced.
+            s.band(
+                edges::Edge::Bottom,
+                8,
+                8,
+                strip.clone(),
+                Some((0, 28)),
+                false,
+            )
+            .unwrap();
+            s.step(&mut cache, 0.).unwrap();
+            let mut host = Host::with_sources();
+            let mut delayed = None;
+            for x in 0..2 {
+                let key = src(x, 3);
+                let mut tile = host.store.remove(&key).unwrap();
+                for y in 4..8 {
+                    for xx in 0..16 {
+                        let to = (y * 16 + xx) * 4;
+                        let from = ((y - 4) * 32 + x as usize * 16 + xx) * 4;
+                        tile.pixels[to..to + 4].copy_from_slice(&strip[from..from + 4]);
+                        if page == Page::Alpha && x == 1 {
+                            tile.pixels[to + 3] = 0;
+                        }
+                        if page == Page::Distinct && x == 1 && xx < 8 {
+                            tile.pixels[to..to + 3].fill(9);
+                        }
+                    }
+                }
+                if page == Page::Sparse && x == 1 {
+                    tile.coverage.as_mut().unwrap()[8] = 0;
+                }
+                if x == 0 {
+                    cache.insert(key, Some(tile)).unwrap();
+                } else {
+                    delayed = Some((key, tile));
+                }
+                s.index(x, 3, 256).unwrap();
+            }
+            let (key, tile) = delayed.unwrap();
+            assert!(matches!(s.step(&mut cache, 0.).unwrap(), Step::NeedTile(k) if k==key));
+            cache.insert(key, Some(tile)).unwrap();
+            s.step(&mut cache, 0.).unwrap();
+            s.layout.unwrap().height
+        }
+        assert_eq!(framed_height(Page::Duplicate), 60.);
+        assert_eq!(framed_height(Page::Distinct), 64.);
+        assert_eq!(framed_height(Page::Sparse), 64.);
+        assert_eq!(framed_height(Page::Alpha), 64.);
+        assert_eq!(framed_height(Page::Flat), 64.);
+    }
+
+    /// The framed height of a 32-wide canvas `canvas_height` rows tall whose page settled at y=28 against an 8-row bottom
+    /// bar, with an overhang that does not match the bar. `page_end`: the motion showed y=28 is where the page ends.
+    fn framed_past_a_settled_edge(canvas_height: f64, page_end: bool) -> f64 {
+        let mut c = source();
+        c.bounds = rect(0., 0., 32., canvas_height);
+        let mut s = session(c, rect(0., 0., 32., 24.), 80);
+        let mut cache = TileCache::new(S, 128.).unwrap();
+        s.step(&mut cache, 0.).unwrap();
+        s.reference(Some(Reference {
+            frame: 0,
+            width: 32,
+            height: 32,
+            rgba: vec![255; 32 * 32 * 4],
+        }))
+        .unwrap();
+        let mut strip = vec![255; 32 * 8 * 4];
+        for (i, p) in strip.chunks_exact_mut(4).enumerate() {
+            if i % 8 < 4 {
+                p[..3].fill(50);
+            }
+        }
+        s.band(edges::Edge::Bottom, 8, 8, strip, Some((0, 28)), page_end)
+            .unwrap();
+        s.step(&mut cache, 0.).unwrap();
+        for ty in 0..(canvas_height as i32 + 15) / 16 {
+            for x in 0..2 {
+                s.index(x, ty, 256).unwrap();
+            }
+        }
+        let _ = s.step(&mut cache, 0.).unwrap();
+        s.layout.unwrap().height
+    }
+
+    #[test]
+    fn the_print_ends_where_the_page_ends_under_its_bar() {
+        // The settled view reaches world y=52 and the bar follows. Rows 52..56 were seen only while the page was
+        // pulled past its end, at whatever phase it was then; at rest the bar covers them.
+        assert_eq!(framed_past_a_settled_edge(56., true), 60.);
+        // Deeper than the bar too: everything past the settled view was seen only past the end.
+        assert_eq!(framed_past_a_settled_edge(70., true), 60.);
+    }
+
+    #[test]
+    fn a_place_the_page_only_stopped_at_keeps_what_lies_beyond() {
+        // Without the motion's evidence of an end, an overhang that is not the bar is page content.
+        assert_eq!(framed_past_a_settled_edge(56., false), 64.);
+        assert_eq!(framed_past_a_settled_edge(70., false), 78.);
+    }
+
+    #[test]
+    fn a_band_with_a_discontinuous_sidebar_keeps_the_initial_edge() {
+        let mut s = session(source(), PANE, 50);
+        let mut cache = TileCache::new(S, 128.).unwrap();
+        assert!(matches!(
+            s.step(&mut cache, 0.).unwrap(),
+            Step::NeedReference
+        ));
+        let r = reference(255);
+        let original = r.rgba.clone();
+        s.reference(Some(r)).unwrap();
+        // A bottom strip and the adjoining screenshot row. The left sidebar's
+        // button moved in the selected observation; evidence inside the pane is irrelevant.
+        let mut strip = original[23 * 40 * 4..].to_vec();
+        strip[..4 * 4].fill(255);
+        strip[40 * 4..].fill(33);
+        assert!(!s
+            .band(edges::Edge::Bottom, 6, 4, strip, None, false)
+            .unwrap());
+        assert_eq!(s.band_rows, [0, 4]);
+        assert_eq!(s.reference.as_ref().unwrap().rgba, original);
+    }
+
+    #[test]
+    fn a_chrome_row_between_the_pane_and_the_strip_joins_across_the_whole_window() {
+        let mut session = session(source(), rect(0., 4., 40., 16.), 50);
+        let mut cache = TileCache::new(S, 128.).unwrap();
+        session.step(&mut cache, 0.).unwrap();
+        session.reference(Some(reference(255))).unwrap();
+        // The pane stops at 20. Both native rows 23 and 24 are chrome.
+        assert!(!session
+            .band(
+                edges::Edge::Bottom,
+                6,
+                6,
+                vec![250; 7 * 40 * 4],
+                None,
+                false
+            )
+            .unwrap());
+    }
+
+    #[test]
+    fn changing_page_under_an_intact_sidebar_does_not_veto_a_strip() {
+        let mut session = session(source(), PANE, 50);
+        let mut cache = TileCache::new(S, 128.).unwrap();
+        session.step(&mut cache, 0.).unwrap();
+        let reference = reference(255);
+        let mut strip = reference.rgba[23 * 40 * 4..].to_vec();
+        // Different page at both inner rows. A single changed pixel on the
+        // right panel is also insufficient evidence of a split control.
+        for y in 0..2 {
+            strip[(y * 40 + 4) * 4..(y * 40 + 28) * 4].fill(126);
+            strip[(y * 40 + 39) * 4..(y * 40 + 40) * 4].fill(126);
+        }
+        let observed = strip[40 * 4..].to_vec();
+        session.reference(Some(reference)).unwrap();
+        assert!(session
+            .band(edges::Edge::Bottom, 6, 4, strip, None, false)
+            .unwrap());
+        session.step(&mut cache, 0.).unwrap();
+        session.step(&mut cache, 0.).unwrap();
+        assert_eq!(
+            &session.reference.as_ref().unwrap().rgba[24 * 40 * 4..],
+            observed
+        );
+    }
+
+    #[test]
+    fn observed_band_changes_neither_the_fill_nor_the_holes_of_the_window_extension() {
+        let mut s = session(source(), PANE, 50);
+        let mut cache = TileCache::new(S, 128.).unwrap();
+        assert!(matches!(
+            s.step(&mut cache, 0.).unwrap(),
+            Step::NeedReference
+        ));
+        let mut r = reference(255);
+        // Rows 26/27 switch in opposite directions between flat background and icons.
+        r.rgba[26 * 40 * 4..27 * 40 * 4].fill(255);
+        let expected = backgrounds(&r.rgba, 40, 30, PANE);
+        let mut changed = r.rgba[24 * 40 * 4..].to_vec();
+        changed[2 * 40 * 4..3 * 40 * 4].copy_from_slice(&r.rgba[27 * 40 * 4..28 * 40 * 4]);
+        changed[3 * 40 * 4..4 * 40 * 4].fill(255);
+        s.reference(Some(r)).unwrap();
+        s.band(edges::Edge::Bottom, 6, 6, changed.clone(), None, false)
+            .unwrap();
+        assert!(matches!(s.step(&mut cache, 0.).unwrap(), Step::NeedIndex));
+        let _ = s.step(&mut cache, 0.).unwrap();
+        assert_eq!(s.backgrounds, expected);
+        assert_eq!(&s.reference.as_ref().unwrap().rgba[24 * 40 * 4..], changed);
     }
 
     #[test]

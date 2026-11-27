@@ -239,7 +239,15 @@ export interface CanvasMeta {
   lastTime: number;
   /** Set when this fragment was merged into another canvas by revisit evidence; it then holds no tiles of its own. */
   attachedTo?: string;
-  presentation?: { sourceCanvas: string; sourceRegion: Rect; referenceFrame: number; offset: Point; extension: string };
+  presentation?: {
+    sourceCanvas: string;
+    sourceRegion: Rect;
+    referenceFrame: number;
+    /** Native row count and actual pixel source. poseFrame records an initial edge confirmed by a later clean observation. */
+    bands?: Partial<Record<'top' | 'bottom', { frame: number; height: number; poseFrame?: number }>>;
+    offset: Point;
+    extension: string;
+  };
 }
 export interface Project {
   id: string;

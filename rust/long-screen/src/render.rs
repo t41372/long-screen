@@ -583,9 +583,52 @@ impl Pass {
         }
     }
 
-    /// The framed print's chrome is the reference frame: the session paints the fixed regions' first frame without
-    /// transients over it, and the row is stored again. Presentation only: a failure is the warning a failed
-    /// reference write is at scan time.
+    fn save_bands(&mut self, ctx: &mut Ctx, finish: bool) {
+        for b in self.session.take_bands(finish) {
+            let key = format!("frame-band/{}/{}", b.canvas, b.edge.name());
+            if b.rows == 0 {
+                ctx.delete(&key);
+                continue;
+            }
+            let mut row = Obj::new().with("frame", b.frame).with("height", b.rows);
+            if let Some((x, y)) = b.settled_at {
+                let mut at = Obj::new().with("x", x as f64).with("y", y as f64);
+                if b.page_end {
+                    at.set("end", true);
+                }
+                row.set("settledAt", at);
+            }
+            if b.initial_rows != b.rows {
+                row.set("initialHeight", b.initial_rows);
+            }
+            if !b.rgba.is_empty() {
+                let stored_rows = b.rgba.len() / (ctx.info.width * 4);
+                match encode_png(&b.rgba, ctx.info.width as u32, stored_rows as u32) {
+                    Ok(image) => {
+                        row.set("image", Js::png(image));
+                    }
+                    Err(e) => {
+                        ctx.emit(&|l| {
+                            Obj::new()
+                                .with("code", "PRESENTATION_REFERENCE_FAILED")
+                                .with("severity", "warning")
+                                .with("message", error_text(&e))
+                                .with(
+                                    "action",
+                                    t(l, "diag.PRESENTATION_REFERENCE_FAILED.action", &[]),
+                                )
+                        });
+                        continue;
+                    }
+                }
+            }
+            ctx.put(&key, row);
+        }
+    }
+
+    /// Save the initial window context after fixed-region transient repair. Horizontal
+    /// bands chosen at other poses are stored separately by `save_bands`.
+    /// Report an unavailable context image through the presentation diagnostic.
     fn patch_reference(&mut self, ctx: &mut Ctx) {
         if !ctx.settings.framing_context() {
             return;
@@ -614,7 +657,17 @@ impl Pass {
             Ok(None) => {}
             Ok(Some(png)) => ctx.put(
                 "frame-reference",
-                Obj::new().with("frame", frame).with("image", Js::png(png)),
+                Obj::new()
+                    .with("frame", frame)
+                    .with_opt(
+                        "topFrame",
+                        Some(self.session.initial_band_source(false)).filter(|&f| f != 0),
+                    )
+                    .with_opt(
+                        "bottomFrame",
+                        Some(self.session.initial_band_source(true)).filter(|&f| f != 0),
+                    )
+                    .with("image", Js::png(png)),
             ),
             Err(e) => {
                 let message = e;
@@ -672,6 +725,7 @@ impl Pass {
         let result =
             self.composite(ctx, frame, plan, prev, next)
                 .and_then(|(observation, latest)| {
+                    self.save_bands(ctx, false);
                     ctx.put(&format!("observation/{}", pad(index)), observation);
                     ctx.rendered_frames = index + 1;
                     self.checkpoint_flush(ctx)?;
@@ -770,6 +824,9 @@ pub fn render(ctx: &mut Ctx, source: &mut dyn FrameSource) -> Result<(), String>
         regions,
         attachments,
     });
+    if ctx.settings.framing_context() {
+        session.enable_frame_bands();
+    }
     // Every stored plan, for where each canvas's page ends (elastic overscroll).
     for key in ctx.keys("plan/") {
         if let (Some(Js::Obj(row)), Ok(index)) = (ctx.get(&key), key["plan/".len()..].parse()) {
@@ -876,6 +933,7 @@ pub fn render(ctx: &mut Ctx, source: &mut dyn FrameSource) -> Result<(), String>
     if outcome.is_ok() && ctx.rendered_frames > 0 {
         pass.finish(ctx);
         pass.patch_reference(ctx);
+        pass.save_bands(ctx, true);
     }
     // The page's `finally`: release the temporal indexes, then store what is still owed.
     pass.compositor.dispose();

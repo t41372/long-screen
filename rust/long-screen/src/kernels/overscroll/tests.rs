@@ -604,3 +604,36 @@ fn a_bounce_while_the_page_pans_sideways_keeps_its_edge() {
     ]);
     assert_eq!(page_edges(&pull, 2976, 2074).top, Some(-9));
 }
+
+#[test]
+fn an_ordinary_turn_or_a_disconnected_revisit_cannot_anchor_a_band() {
+    let path: Vec<i64> = [0; 15]
+        .into_iter()
+        .chain([30, 5, -10, -15, -13, -9, 14])
+        .collect();
+    let mut track = along_y(&path);
+    assert_eq!(band_edges(&track, 128, Edges::default())[0], None);
+    // A pause after the tip would qualify, but a different visit takes us back inside.
+    let i = track.len() - 1;
+    track.insert(
+        i,
+        Pose {
+            frame: i as u32,
+            x: 0,
+            y: -9,
+        },
+    );
+    track[i + 1].frame += 10;
+    assert_eq!(band_edges(&track, 128, Edges::default())[0], None);
+}
+
+#[test]
+fn a_long_hold_at_the_outer_turn_is_itself_a_band_observation() {
+    let path: Vec<i64> = [0; 15]
+        .into_iter()
+        .chain([20, 5, -10])
+        .chain([-15; 15])
+        .chain([-13, -9, -9, 12])
+        .collect();
+    assert_eq!(band_edges(&along_y(&path), 128, Edges::default())[0], None);
+}

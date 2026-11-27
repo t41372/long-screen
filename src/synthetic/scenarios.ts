@@ -1,6 +1,6 @@
 import type { Point, Rect, RGBA } from '../types.ts';
 import { rng } from '../core/math.ts';
-import { springyThread } from './springy-thread.ts';
+import { springyThread, springyThreadPath } from './springy-thread.ts';
 import {
   constantFrames,
   type Expectations,
@@ -21,6 +21,117 @@ const expect = (partial: Partial<Expectations> = {}): Expectations => ({
   status: 'complete',
   ...partial,
 });
+/** `lift(index)`: rows the whole window, and the bar with it, has sprung upward at that frame (own_f's composer
+ *  rises with its window); the page's path already includes it. */
+function insetGlassFooter(path: Point[], fps: number, lift?: (index: number) => number): Scenario {
+  const width = 384, height = 544;
+  const world = makeWorld(width, 1900, 811, 'cards');
+  const layer: Layer = { id: 'answer', world, viewport: { x: 0, y: 0, width, height }, path };
+  const rect = { x: 6, y: 448, width: width - 12, height: 80 }, ink: RGB = [20, 21, 23];
+  const barAt = (y: number) =>
+    glassBar(
+      'composer',
+      { ...rect, y },
+      () => layer,
+      (band) => {
+        for (const x of [8, 42, rect.width - 82, rect.width - 45]) {
+          lineIcon(band, { x, y: 17, width: 26, height: 35 }, x + 91, ink);
+        }
+        band.textLine(8, 55, 110, 374, ink, 1.2);
+        band.textLine(rect.width - 104, 55, 94, 972, ink, 1.2);
+        band.stroke({ x: 0, y: 0, width: rect.width, height: rect.height }, [125, 127, 129]);
+      },
+      'bottom',
+      [.23, .48],
+    );
+  const footer = barAt(rect.y);
+  if (lift) {
+    const lifted = new Map<number, Overlay>([[0, footer]]);
+    const rest = footer.draw;
+    footer.draw = (frame, index, time) => {
+      const up = lift(index);
+      if (!lifted.has(up)) lifted.set(up, barAt(rect.y - up));
+      return up ? lifted.get(up)!.draw(frame, index, time) : rest(frame, index, time);
+    };
+  }
+  // The fixed overlay oracle uses the stationary tail.
+  footer.settled = path.length - 1;
+  return {
+    name: 'inset-glass-footer',
+    width,
+    height,
+    description: '描边的玻璃输入栏浮在页底上方；滚到最远处后折返、停住。',
+    background: [251, 250, 246],
+    layers: [layer],
+    frames: constantFrames(path.length, fps),
+    overlays: [fixedBand('header', { x: 0, y: 0, width, height: 41 }, 97), footer],
+    expect: expect({ fragments: { answer: 0 }, framedBands: [{ edge: 'bottom', height: height - rect.y, frame: 64 }] }),
+  };
+}
+
+/** The inset footer's recording, stopped while the whole window still springs: in the last frames the bar is not where
+ *  it rested, so the bar has to be read from an earlier view. */
+function bouncedGlassFooter(fps: number): Scenario {
+  const rest = linearPath([{ x: 0, y: 0 }, { x: 0, y: 1248 }, { x: 0, y: 936 }, { x: 0, y: 936 }], [64, 16, 18]);
+  const spring = [10, 20, 28, 32, 30, 26];
+  const path = [...rest, ...spring.map((up) => ({ x: 0, y: 936 + up }))];
+  const scene = insetGlassFooter(path, fps, (index) => index < rest.length ? 0 : spring[index - rest.length]);
+  scene.name = 'bounced-glass-footer';
+  scene.description = '描边的玻璃输入栏浮在页底上方；录屏停在整窗回弹的中途，最后几帧里输入栏不在原位。';
+  // The bar's canvas is checked against the last frame that shows it at rest: it stops at the view the bar was read
+  // from (`Region.until`), so the displaced bar of the last frames is not written into it.
+  scene.overlays[1].settled = rest.length - 1;
+  return scene;
+}
+
+/** A glass capsule narrower than half the screen and to one side of its centre, over the inset footer's page and
+ *  path: a bar is read by its own proportions, not by the window's width. */
+function narrowGlassCapsule(path: Point[], fps: number): Scenario {
+  const scene = insetGlassFooter(path, fps);
+  const width = scene.width, rect = { x: 16, y: 448, width: 160, height: 80 }, ink: RGB = [20, 21, 23];
+  const footer = glassBar(
+    'capsule',
+    rect,
+    () => scene.layers[0],
+    (band) => {
+      for (const x of [10, 44, rect.width - 70, rect.width - 36]) {
+        lineIcon(band, { x, y: 22, width: 26, height: 35 }, x + 53, ink);
+      }
+      band.stroke({ x: 0, y: 0, width: rect.width, height: rect.height }, [125, 127, 129]);
+    },
+    'bottom',
+    [.23, .48],
+  );
+  footer.settled = path.length - 1;
+  scene.name = 'narrow-glass-capsule';
+  scene.description = '比半个屏幕还窄、偏在一侧的描边玻璃胶囊浮在页底上方；滚到最远处后折返、停住。';
+  scene.overlays = [fixedBand('header', { x: 0, y: 0, width, height: 41 }, 97), footer];
+  return scene;
+}
+
+/** The lower material lags for five frames as the drag reverses. The same page,
+ *  icons, outline and moving margin also exercise rigid travel and a short overlap. */
+export function floatingThread(mode: 'spring' | 'rigid' | 'thin' = 'spring'): Scenario {
+  const path = springyThreadPath().map(({ y }) => ({ x: 0, y: Math.round(y * .65) }));
+  if (mode === 'thin') {
+    // Jump two card heights. Only 71 of the 407 owned page rows remain in common.
+    const end = path[path.length - 1].y + 2 * 168;
+    for (let i = 0; i < 8; i++) path.push({ x: 0, y: end });
+  }
+  const scene = insetGlassFooter(path, 60), layer = scene.layers[0];
+  if (mode === 'spring') {
+    // The majority of the page, including the material under the glass, lags the drag on reversal.
+    // Use its trajectory as the rigid reference. The upper rows still follow the drag.
+    const lag = path.map((p, i) => i >= 19 && i <= 23 ? -Math.round((p.y - path[i - 1].y) * .26) : 0);
+    layer.path = path.map((p, i) => ({ x: p.x, y: p.y + lag[i] }));
+    layer.rowOffset = (y, i) => y <= scene.height * .44 ? -lag[i] : 0;
+  }
+  scene.name = 'springy-glass-thread';
+  scene.description = '拖动中途反向，页面上下两部分短暂不同步；同一条浮动输入栏始终遮住正文。';
+  scene.expect = expect({ fragments: { answer: 0 } });
+  return scene;
+}
+
 /** Pre-rendered static band drawn identically in every frame (status bar, toolbar, tab bar, sticky header). */
 export function fixedBand(id: string, rect: Rect, seed: number, colour: RGB = [38, 59, 51]): Overlay {
   const band = new World(rect.width, rect.height, colour);
@@ -332,6 +443,10 @@ export const SCENARIO_NAMES = [
   'scroll-back-cards',
   'map-sheet-corners',
   'springy-thread',
+  'springy-glass-thread',
+  'inset-glass-footer',
+  'narrow-glass-capsule',
+  'bounced-glass-footer',
 ] as const;
 export type ScenarioName = typeof SCENARIO_NAMES[number];
 /** Nested scrolling, which the engine does not reconstruct yet (docs/ARCHITECTURE.md §九): a scroll box that moves
@@ -780,6 +895,8 @@ export function buildScenario(name: ScenarioName | string): Scenario {
         }),
       };
     }
+    case 'springy-glass-thread':
+      return floatingThread();
     case 'springy-thread':
       return springyThread();
     case 'repeated-list-reversal': {
@@ -996,6 +1113,12 @@ export function buildScenario(name: ScenarioName | string): Scenario {
         }),
       };
     }
+    case 'inset-glass-footer':
+      return insetGlassFooter(linearPath([{ x: 0, y: 0 }, { x: 0, y: 1248 }, { x: 0, y: 936 }, { x: 0, y: 936 }], [64, 16, 18]), 30);
+    case 'bounced-glass-footer':
+      return bouncedGlassFooter(30);
+    case 'narrow-glass-capsule':
+      return narrowGlassCapsule(linearPath([{ x: 0, y: 0 }, { x: 0, y: 1248 }, { x: 0, y: 936 }, { x: 0, y: 936 }], [64, 16, 18]), 30);
     case 'toolbar-collapse': {
       const world = makeWorld(900, 2400, 201, 'article');
       const path = linearPath([{ x: 0, y: 0 }, { x: 0, y: 1400 }], [50]);
@@ -1030,7 +1153,7 @@ export function buildScenario(name: ScenarioName | string): Scenario {
         layers: [layer],
         overlays: [header],
         frames: frames(path.length),
-        expect: expect({ fragments: { body: 0 } }),
+        expect: expect({ fragments: { body: 0 }, framedBands: [{ edge: 'top', height: 96, frame: 0 }] }),
       };
     }
     case 'chrome-everything': {

@@ -8,7 +8,9 @@
 
 use crate::engine::render::{FramePlan, PlanPlacement};
 use crate::kernels::geometry::{js_round, Rect};
-use crate::kernels::overscroll::{background_lines, page_edges, Edges, Lines, Pose, SIDES};
+use crate::kernels::overscroll::{
+    background_lines, band_edges, page_edges, Edges, Lines, Pose, SIDES,
+};
 use std::collections::HashMap;
 
 /// Lines next to the edge a strip may still show something other than background in: an edge read from the motion
@@ -28,6 +30,7 @@ pub struct Overscroll {
     plans: Vec<(u32, PlanPlacement)>,
     /// Page edges by canvas.
     edges: Option<HashMap<String, Edges>>,
+    band_edges: Option<HashMap<String, [Option<i64>; 2]>>,
     /// The lines last left out per layer, with the canvas and pose they were measured at.
     last: HashMap<String, (String, f64, f64, [i64; 4])>,
 }
@@ -75,6 +78,12 @@ impl Overscroll {
             };
             track.sort_by_key(|p| p.frame);
             let found = page_edges(&track, w, h);
+            if let Some(targets) = &mut self.band_edges {
+                let bands = band_edges(&track, h, found);
+                if bands != [None; 2] {
+                    targets.insert(canvas.clone(), bands);
+                }
+            }
             if !found.is_empty() {
                 edges.insert(canvas, found);
             }
@@ -82,6 +91,29 @@ impl Overscroll {
         self.plans = Vec::new();
         self.edges = Some(edges);
         Ok(())
+    }
+
+    pub fn enable_band_edges(&mut self) {
+        self.band_edges.get_or_insert_with(HashMap::new);
+    }
+
+    /// Whether each of a canvas's band edges (top, bottom) is where its page ends: a settled edge [`page_edges`]
+    /// found, rather than the stop of an interrupted spring that [`band_edges`] also reports.
+    pub fn band_ends(&self, canvas: &str) -> [bool; 2] {
+        let bands = self.band_edges(canvas);
+        let page = self.edges.as_ref().and_then(|e| e.get(canvas));
+        [
+            bands[0].is_some() && bands[0] == page.and_then(|e| e.top),
+            bands[1].is_some() && bands[1] == page.and_then(|e| e.bottom),
+        ]
+    }
+
+    pub fn band_edges(&self, canvas: &str) -> [Option<i64>; 2] {
+        self.band_edges
+            .as_ref()
+            .and_then(|edges| edges.get(canvas))
+            .copied()
+            .unwrap_or_default()
     }
 
     /// The lines of each side ([`SIDES`] order) a placement leaves out: on a side whose pose runs past the page's
