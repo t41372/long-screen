@@ -106,6 +106,8 @@ fn finish_falls_back_to_one_solid_pane_with_no_evidence() {
     let cell = 24usize; // cols = rows = 1
     let zeros = vec![0.0; 4];
     let input = FinishInput {
+        footer_outlines: None,
+        footer_shown_frame: None,
         width,
         height,
         cell,
@@ -172,6 +174,8 @@ fn learn(width: usize, height: usize, frames: &[Vec<u8>]) -> Vec<RegionOut> {
         assert!(learner.add(&field, &pair[0], &pair[1], None));
     }
     let input = FinishInput {
+        footer_outlines: None,
+        footer_shown_frame: None,
         width,
         height,
         cell: learner.cell,
@@ -324,7 +328,9 @@ fn wide_margin_bands(sidebar_text: bool) -> super::bands::Bands {
         w as f64,
         h as f64,
         1.0,
+        None,
     )
+    .ownership
 }
 
 // test_2: the browser's tab panel and ChatGPT's sidebar stand still, and so does the empty dark margin of the chat
@@ -402,6 +408,8 @@ fn learn_fields_seeing(
         .flat_map(|&v| [v, v, v, 255])
         .collect();
     let input = FinishInput {
+        footer_outlines: None,
+        footer_shown_frame: None,
         width,
         height,
         cell: learner.cell,
@@ -631,7 +639,9 @@ fn glass_bands_over(
         w as f64,
         h as f64,
         1.0,
+        None,
     )
+    .ownership
 }
 
 #[test]
@@ -801,7 +811,9 @@ fn thumb_bands(t: Thumb) -> super::bands::Bands {
         w as f64,
         h as f64,
         1.0,
+        None,
     )
+    .ownership
 }
 
 #[test]
@@ -904,7 +916,9 @@ fn vote_bands_with_objects(
         w as f64,
         h as f64,
         1.0,
+        None,
     )
+    .ownership
 }
 
 // new_ip_3's bottom bar: its last rows stand still only about 1.5 to 2 times as often as they follow the page (the
@@ -1096,7 +1110,9 @@ fn sheet_bands(t: Sheet) -> (Bands, Bands, i64, i64) {
             nw as f64,
             nh as f64,
             factor as f64,
+            None,
         )
+        .ownership
     };
     let (found, mut bands) = (detect(), detect());
     super::bands::extend_past_bar_edges(
@@ -1191,4 +1207,162 @@ fn a_fade_over_the_page_stays_page() {
 fn rows_standing_still_down_to_the_cap_are_no_bar_edge() {
     let (_, bands, before, after) = sheet_bands(Sheet { from: 150, ..SHEET });
     assert_eq!((bands.bar_edge.1, after), (None, before));
+}
+
+// A glass footer with two groups of fixed glyphs, a common one-pixel rim, and
+// a narrow strip of moving page below the rim. A real line of scrolling text
+// in that strip must remain available as page content.
+#[derive(Clone, Copy, PartialEq)]
+enum FooterShape {
+    Outlined,
+    Filled,
+    Separate,
+}
+fn inset_band(groups: usize, shape: FooterShape, text_below: bool) -> super::bands::Bands {
+    inset_layout(groups, shape, text_below, false).ownership
+}
+fn inset_layout(
+    groups: usize,
+    shape: FooterShape,
+    text_below: bool,
+    docked: bool,
+) -> super::bands::BandLayouts {
+    let (w, h, top, bottom) = (192usize, 144usize, 92usize, 128usize);
+    let frames = 20.0;
+    let mut image = vec![230; w * h * 4];
+    let mut fixed = vec![0.; w * h];
+    let mut moving = vec![0.; w * h];
+    let mut row_fixed = vec![0.; h];
+    let mut row_moving = vec![0.; h];
+    for y in 0..h {
+        for x in 0..w {
+            let in_bar = (top..bottom).contains(&y) && (4..w - 4).contains(&x);
+            let glyph = ((18..50).contains(&x) || (groups == 2 && (140..172).contains(&x)))
+                && (102..118).contains(&y)
+                && x % 8 < 4;
+            let rim = shape == FooterShape::Outlined
+                && in_bar
+                && (y == top || y == bottom - 1 || x == 4 || x == w - 5);
+            let text = text_below && (bottom + 3..h - 3).contains(&y) && x % 8 < 4;
+            let c = if rim || (glyph && in_bar) || text {
+                32
+            } else if in_bar && shape != FooterShape::Separate {
+                220
+            } else {
+                230
+            };
+            image[(y * w + x) * 4..(y * w + x) * 4 + 3].fill(c);
+            if x % 4 == 2 && (2..w - 2).contains(&x) {
+                if in_bar && (102..118).contains(&y) {
+                    fixed[y * w + x] = frames;
+                    row_fixed[y] += frames;
+                } else {
+                    moving[y * w + x] = frames;
+                    row_moving[y] += frames;
+                }
+            }
+        }
+    }
+    let mut outlines = FooterOutlines::default();
+    for _ in 0..frames as usize {
+        outlines.observe(&image, w, h, 1, 24);
+    }
+    let mut row_change = vec![5. * frames; h];
+    if docked {
+        row_change[bottom..].fill(0.);
+    }
+    super::bands::detect_bands(
+        w as i64,
+        h as i64,
+        frames,
+        &row_change,
+        Some((&row_fixed, &row_moving)),
+        (&fixed, &moving),
+        &vec![frames; w],
+        &vec![0.; w],
+        Some(&Rgba {
+            width: w,
+            height: h,
+            data: &image,
+        }),
+        w as f64,
+        h as f64,
+        1.,
+        Some((&outlines, 24)),
+    )
+}
+#[test]
+fn inset_footer_looks_past_the_outline_to_both_groups() {
+    assert_eq!(inset_band(2, FooterShape::Outlined, false).bottom, 92);
+}
+#[test]
+fn inset_footer_requires_a_shared_outline_and_separate_glyph_groups() {
+    assert_eq!(inset_band(1, FooterShape::Outlined, false).bottom, 144);
+    assert_eq!(inset_band(2, FooterShape::Separate, false).bottom, 144);
+}
+#[test]
+fn inset_footer_preserves_the_readable_moving_line_below_a_control() {
+    assert_eq!(inset_band(2, FooterShape::Outlined, true).bottom, 144);
+}
+
+#[test]
+fn inset_footer_accepts_a_shared_filled_silhouette() {
+    assert_eq!(inset_band(2, FooterShape::Filled, false).bottom, 92);
+}
+
+#[test]
+fn distant_fixed_icons_beside_an_empty_outline_are_separate_controls() {
+    let (width, height) = (640, 144);
+    let mut image = vec![230u8; width * height * 4];
+    let mut fixed = vec![0.; width * height];
+    let moving = vec![0.; width * height];
+    // One broad, empty field and an independent fixed tool in each screen corner.
+    for y in 98..130 {
+        for x in 0..width {
+            let outline = (144..496).contains(&x) && (y == 98 || y == 129 || x == 144 || x == 495);
+            let icon = (!(48..592).contains(&x)) && (105..120).contains(&y) && x % 8 < 4;
+            if outline || icon {
+                let p = (y * width + x) * 4;
+                image[p..p + 3].fill(24);
+            }
+            if !(48..592).contains(&x) {
+                fixed[y * width + x] = 10.;
+            }
+        }
+    }
+    let mut outlines = FooterOutlines::default();
+    for _ in 0..10 {
+        outlines.observe(&image, width, height, 1, 24);
+    }
+    assert_eq!(
+        outlines.footer(
+            &Rgba {
+                width,
+                height,
+                data: &image
+            },
+            24,
+            1,
+            width,
+            (&fixed, &moving),
+            10.,
+            &vec![40.; height],
+        ),
+        None
+    );
+}
+
+#[test]
+fn only_an_inset_footer_has_a_separate_registration_extent() {
+    let absent = inset_layout(1, FooterShape::Outlined, false, false);
+    assert_eq!(absent.ownership.bottom, 144);
+    assert!(absent.registration.is_none());
+
+    let inset = inset_layout(2, FooterShape::Outlined, false, false);
+    assert_eq!(inset.ownership.inset_bottom, Some(92));
+    assert_eq!(inset.registration.unwrap().bottom, 144);
+
+    let ordinary = inset_layout(2, FooterShape::Filled, false, true);
+    assert_eq!(ordinary.ownership.bottom, 128);
+    assert!(ordinary.registration.is_none());
 }

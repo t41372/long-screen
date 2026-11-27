@@ -664,8 +664,10 @@ impl Run<'_> {
             self.features.get(&index).map(features)
         };
         let labels = &ctx
-            .atlas
+            .registration
             .as_ref()
+            .map(|(_, atlas)| atlas)
+            .or(ctx.atlas.as_ref())
             .ok_or("no region atlas")?
             .at(index)
             .0
@@ -896,15 +898,36 @@ fn finish(ctx: &mut Ctx, mut run: Run) -> Finished {
 }
 
 fn session(ctx: &Ctx, regions: Vec<SolveRegion>) -> SolveSession {
-    SolveSession::new(SolveConfig {
-        width: ctx.info.width,
-        height: ctx.info.height,
-        factor: ctx.factor as u32,
-        radius: ctx.refine_radius,
-        noise: ctx.noise,
-        voting_budget: VOTING_RING_BYTES,
-        regions,
-    })
+    SolveSession::with_ownership(
+        SolveConfig {
+            width: ctx.info.width,
+            height: ctx.info.height,
+            factor: ctx.factor as u32,
+            radius: ctx.refine_radius,
+            noise: ctx.noise,
+            voting_budget: VOTING_RING_BYTES,
+            regions,
+        },
+        |tracker| {
+            ctx.registration.as_ref()?;
+            ctx.regions.iter().find(|r| r.id == tracker.id).map(shape)
+        },
+    )
+}
+
+/// The label and shape must come from the same partition: the uncut pane can still contain fixed islands.
+fn registration<'a>(ctx: &'a Ctx<'_>, owner: usize) -> (&'a RegionOut, u8) {
+    let r = &ctx.regions[owner];
+    match &ctx.registration {
+        Some((layout, _)) => {
+            let code = layout.codes[owner];
+            (
+                code.checked_sub(1).map_or(r, |i| &layout.regions[i]),
+                code as u8,
+            )
+        }
+        None => (r, (owner + 1) as u8),
+    }
 }
 
 /// Runs the solve pass.
@@ -922,17 +945,20 @@ pub fn solve(
         .iter()
         .enumerate()
         .filter(|(_, r)| kind_str(r) != "ignore")
-        .map(|(i, r)| SolveRegion {
-            id: r.id.clone(),
-            name: region_name(r),
-            moving: kind_str(r) == "moving",
-            kind: kind_str(r).to_string(),
-            unassigned: r.unassigned,
-            code: (i + 1) as u8,
-            shape: shape(r),
-            epochs: r.epochs.clone(),
-            sticky: r.sticky.clone(),
-            nest: None,
+        .map(|(i, r)| {
+            let (support, code) = registration(ctx, i);
+            SolveRegion {
+                id: r.id.clone(),
+                name: region_name(r),
+                moving: kind_str(r) == "moving" && code != 0,
+                kind: kind_str(r).to_string(),
+                unassigned: r.unassigned,
+                code,
+                shape: shape(support),
+                epochs: support.epochs.clone(),
+                sticky: support.sticky.clone(),
+                nest: None,
+            }
         })
         .collect();
     let mut run = Run {
@@ -960,6 +986,7 @@ pub fn solve(
     if !done.found.is_empty() && !ctx.stop_requested && !ctx.partial {
         solve_nested(ctx, source, &features, done.found)?;
     }
+    ctx.registration = None;
     ctx.persist();
     Ok(())
 }
@@ -1029,14 +1056,15 @@ fn nested_children(ctx: &Ctx, found: &[&NestedFound], plans: &[Option<Obj>]) -> 
                 },
             )
             .collect();
+        let (support, code) = registration(ctx, parent);
         c.regions.push(SolveRegion {
             id: id.clone(),
             name,
             moving: true,
             kind: "moving".to_string(),
             unassigned: r.unassigned,
-            code: (parent + 1) as u8,
-            shape: shape(r),
+            code,
+            shape: shape(support),
             epochs: Vec::new(),
             sticky: Vec::new(),
             nest: Some(Nest {

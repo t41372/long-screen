@@ -126,6 +126,7 @@ export interface FramedCanvas {
   height: number;
   sourceRegion: Rect;
   referenceFrame: number;
+  bandRows: { top: number; bottom: number };
   offset: { x: number; y: number };
   tileCount: number;
   observedPixels: number;
@@ -197,6 +198,33 @@ export class FramingSessionHandle {
       pixels.free();
     }
   }
+  band(
+    edge: 'top' | 'bottom',
+    height: number,
+    initialHeight: number,
+    image?: RGBA,
+    settledAt?: { x: number; y: number; end?: true },
+  ): boolean {
+    const data = image ? this.core.upload(image.data) : undefined;
+    try {
+      return this.core.check(
+        this.exports.ls_framing_band(
+          this.handle,
+          edge === 'top' ? 0 : 1,
+          height,
+          initialHeight,
+          settledAt?.x ?? NaN,
+          settledAt?.y ?? NaN,
+          settledAt?.end ? 1 : 0,
+          data?.ptr ?? 0,
+          image?.data.byteLength ?? 0,
+        ),
+        'framing band',
+      ) === 1;
+    } finally {
+      data?.free();
+    }
+  }
   /** One stored level-0 tile-index row of the source canvas. */
   index(x: number, y: number, observed: number): void {
     this.core.check(this.exports.ls_framing_index(this.handle, x, y, observed), 'framing index');
@@ -231,6 +259,7 @@ export class FramingSessionHandle {
       default: {
         const id = r.str(), width = r.f64(), height = r.f64();
         const sourceRegion = { x: r.f64(), y: r.f64(), width: r.f64(), height: r.f64() }, referenceFrame = r.u32();
+        const bandRows = { top: r.u32(), bottom: r.u32() };
         const offset = { x: r.f64(), y: r.f64() };
         return {
           kind: 'framed',
@@ -240,6 +269,7 @@ export class FramingSessionHandle {
             height,
             sourceRegion,
             referenceFrame,
+            bandRows,
             offset,
             tileCount: r.f64(),
             observedPixels: r.f64(),

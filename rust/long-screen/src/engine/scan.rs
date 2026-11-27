@@ -12,7 +12,7 @@
 //! converted, the frame-reference image).
 
 use crate::engine::diagnostic::{Diagnostic, Severity};
-use crate::engine::layers::{ManualRegion, RegionLearner};
+use crate::engine::layers::{ManualRegion, RegionLearner, RegistrationLayout};
 use crate::kernels::features::{extract_features, match_features, Feature, MAX_FEATURES_DEFAULT};
 use crate::kernels::layers::{Field, FieldMotion};
 use crate::kernels::motion::{self, Gray, MatchPoints, Motion, MotionField, MOTION_CELL};
@@ -128,6 +128,7 @@ impl std::error::Error for ScanError {}
 /// The run's regions and the diagnostics about their shape.
 pub struct ScanRegions {
     pub regions: Vec<RegionOut>,
+    pub registration: Option<RegistrationLayout>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -385,10 +386,10 @@ impl ScanSession {
     /// Builds the run's regions (none when no frame was analysed) from the learned evidence, or from `manual` when
     /// the run has hand-placed regions, and the diagnostics about the resulting layout.
     pub fn finish(&self, manual: &[ManualRegion]) -> ScanRegions {
-        let regions = if self.analysed == 0 {
-            Vec::new()
+        let (regions, registration) = if self.analysed == 0 {
+            (Vec::new(), None)
         } else {
-            self.learner.finish(
+            self.learner.finish_layouts(
                 self.width as f64,
                 self.height as f64,
                 manual,
@@ -398,6 +399,7 @@ impl ScanSession {
         let diagnostics = region_diagnostics(&regions, manual.len());
         ScanRegions {
             regions,
+            registration,
             diagnostics,
         }
     }

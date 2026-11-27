@@ -8,11 +8,20 @@ use crate::kernels::geometry::{js_ceil, js_floor, js_round};
 // ---------------------------------------------------------------------------------------------------------------
 // Stage: band detection (stationary top/bottom/left/right edges) + texture test.
 // ---------------------------------------------------------------------------------------------------------------
+pub struct BandLayouts {
+    /// The floating bar's canvas stops at the view the bar was read from ([`super::footer::Footer::stops`]).
+    pub footer_stops: bool,
+    pub ownership: Bands,
+    /// Ordinary bands before the floating-footer fallback. Absent when the two layouts coincide.
+    pub registration: Option<Bands>,
+}
+
 pub struct Bands {
     pub top: i64,
     pub bottom: i64,
     pub left: i64,
     pub right: i64,
+    pub inset_bottom: Option<usize>,
     pub exact_left: Option<f64>,
     pub exact_right: Option<f64>,
     /// Whether the change test itself found the top / bottom band (not the row votes).
@@ -137,12 +146,12 @@ pub(super) const STATIONARY_STRUCTURE_SHARE: f64 = 0.2;
 /// times as often as the main motion) for the pixel to count as part of a fixed object (`fixed_pixels`). Over the
 /// middle 40 % of the screen, where only the page scrolls, no sampled pixel of any iPhone recording reaches even 0.2;
 /// the result on the recordings is the same anywhere in 0.2–0.3.
-const FIXED_PIXEL_SHARE: f64 = 0.25;
+pub(super) const FIXED_PIXEL_SHARE: f64 = 0.25;
 /// Sampled pixels (every 4th analysis column) of a fixed object a row must hold to carry a vote band on: about one
 /// icon's width, not a stray pixel. The objects in the lower half of new_ip_2's and new_ip_3's bars give their rows
 /// 4–10; the scroll-to-bottom button floating above new_ip_3's input bar 2–5, and some rows of the page under
 /// pub_7's bar 2–4. With 3, pub_7's band walks 160 px into the page.
-const FIXED_ROW_SAMPLES: usize = 5;
+pub(super) const FIXED_ROW_SAMPLES: usize = 5;
 /// Native pixels of rows without such an object a vote band's extension may cross: the spacing between the rows of
 /// one bar's objects. Across 40 px, pub_7's band reaches a few rows of its page that pass the count above and walks
 /// 150 px into it; across 30 px, new_ip_3's input bar reaches the button floating above it (with 4 samples a row).
@@ -410,7 +419,8 @@ pub fn detect_bands(
     native_width: f64,
     native_height: f64,
     factor: f64,
-) -> Bands {
+    outlines: Option<(&super::FooterOutlines, usize)>,
+) -> BandLayouts {
     let (mut top, mut bottom) = (0i64, height);
     let mut by_change = (false, false);
     if informative_frames >= 2.0 {
@@ -529,6 +539,72 @@ pub fn detect_bands(
             }
         }
     }
+    let footer = if bottom == height && informative_frames >= 2.0 {
+        outlines
+            .zip(reference)
+            .and_then(|((outlines, cell), image)| {
+                outlines.footer(
+                    image,
+                    cell,
+                    factor as usize,
+                    width as usize,
+                    pixel_votes,
+                    informative_frames,
+                    row_change,
+                )
+            })
+    } else {
+        None
+    };
+    let inset_bottom = footer.map(|f| f.top);
+    // Side-panel texture and native boundaries also depend on which middle rows are visible.
+    let sides = |bottom, inset_bottom| {
+        horizontal_bands(
+            width,
+            height,
+            top,
+            bottom,
+            inset_bottom,
+            by_change,
+            informative_frames,
+            row_votes.is_some(),
+            pixel_votes,
+            col_moving,
+            col_mean,
+            reference,
+            native_width,
+            native_height,
+            factor,
+        )
+    };
+    BandLayouts {
+        footer_stops: footer.is_some_and(|f| f.stops),
+        registration: inset_bottom.map(|_| sides(bottom, None)),
+        ownership: sides(
+            inset_bottom.map_or(bottom, |y| (y / factor as usize) as i64),
+            inset_bottom,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn horizontal_bands(
+    width: i64,
+    height: i64,
+    top: i64,
+    bottom: i64,
+    inset_bottom: Option<usize>,
+    by_change: (bool, bool),
+    informative_frames: f64,
+    has_row_votes: bool,
+    pixel_votes: (&[f64], &[f64]),
+    col_moving: &[f64],
+    col_mean: &[f64],
+    reference: Option<&Rgba>,
+    native_width: f64,
+    native_height: f64,
+    factor: f64,
+) -> Bands {
     let mm = if let Some(img) = reference {
         middle_mean(width, top, bottom, factor, img)
     } else {
@@ -556,7 +632,7 @@ pub fn detect_bands(
         // never follows the page; a fixed panel standing still beyond it (new_mac_4's minimap) then stayed in the
         // moving layer. With the votes at hand, the walk crosses such a thumb when what it reaches beyond is a panel
         // standing still (`past_thumb`); the thumb then belongs to the band.
-        if row_votes.is_some() {
+        if has_row_votes {
             let moved =
                 |x: i64| stat_at(col_moving, x) / informative_frames >= STATIONARY_COLUMN_SHARE;
             let texture = |from: i64, to: i64| {
@@ -687,6 +763,7 @@ pub fn detect_bands(
         }
     }
     Bands {
+        inset_bottom,
         top,
         bottom,
         left,

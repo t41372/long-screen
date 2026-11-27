@@ -14,7 +14,7 @@ const MAX_TILES = 20000;
 /** Presentation is deliberately separate from reconstruction. No toolbar is translated into world coordinates,
  * no sidebar icons are stretched or repeated, and background extensions never count as observed evidence.
  * The framed canvas is built by the engine's framing session (rust/long-screen/src/engine/framing.rs, docs/ARCHITECTURE.md §十
- * "呈现画布"); this module is its host — the frame-reference row and its PNG decode, the source canvas's tile index,
+ * "呈现画布"); this module is its host — the initial reference and observed band PNGs, the source canvas's tile index,
  * bringing tiles into the cache and storing the ones it fills, the pause/stop checkpoint before each output tile,
  * and the canvas row. */
 export function frameLayout(source: RGBA, region: Region, canvas: CanvasMeta): FrameLayout {
@@ -53,15 +53,40 @@ export async function buildFramedCanvas(
     tiles.size,
     options?.maxTiles ?? MAX_TILES,
   );
+  const bands: NonNullable<CanvasMeta['presentation']>['bands'] = {};
   try {
     for (;;) {
       const step = session.step(tiles.engine, performance.now());
       switch (step.kind) {
         case 'reference': {
-          const reference = await store.get<{ frame: number; image: Blob }>('frame-reference');
+          const reference = await store.get<{ frame: number; image: Blob; topFrame?: number; bottomFrame?: number }>('frame-reference');
           session.reference(
             reference && { frame: reference.frame, image: await decodePNG(new Uint8Array(await reference.image.arrayBuffer())) },
           );
+          if (reference) {
+            for (const edge of ['top', 'bottom'] as const) {
+              const band = await store.get<
+                { frame: number; height: number; initialHeight?: number; settledAt?: { x: number; y: number; end?: true }; image?: Blob }
+              >(
+                `frame-band/${sourceCanvas.id}/${edge}`,
+              );
+              if (band) {
+                const initialHeight = band.initialHeight ?? band.height;
+                const used = session.band(
+                  edge,
+                  band.height,
+                  initialHeight,
+                  band.image && await decodePNG(new Uint8Array(await band.image.arrayBuffer())),
+                  band.settledAt,
+                );
+                const height = used ? band.height : initialHeight;
+                if (!height) continue;
+                const poseFrame = used ? band.frame : 0;
+                const frame = poseFrame || (edge === 'top' ? reference.topFrame : reference.bottomFrame) || 0;
+                bands[edge] = { frame, height, ...(frame !== poseFrame && { poseFrame }) };
+              }
+            }
+          }
           break;
         }
         case 'index':
@@ -90,6 +115,12 @@ export async function buildFramedCanvas(
           return undefined;
         case 'framed': {
           const framed = step.canvas;
+          for (const edge of ['top', 'bottom'] as const) {
+            const band = bands[edge];
+            if (!band) continue;
+            if (framed.bandRows[edge]) band.height = framed.bandRows[edge];
+            else delete bands[edge];
+          }
           const meta: CanvasMeta = {
             ...sourceCanvas,
             id: framed.id,
@@ -111,6 +142,7 @@ export async function buildFramedCanvas(
               sourceCanvas: sourceCanvas.id,
               sourceRegion: framed.sourceRegion,
               referenceFrame: framed.referenceFrame,
+              ...(Object.keys(bands).length && { bands }),
               offset: framed.offset,
               extension:
                 'Native-scale reference chrome shown once; flat background-only extensions are presentation, NOT observed world content. Other panes in the frame are reference snapshots, NOT merged trajectories. Coverage bits mark copied evidence; opaque extension pixels are deliberately not covered.',

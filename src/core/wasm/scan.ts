@@ -104,11 +104,16 @@ export class ScanSession {
     };
   }
   /** The run's regions (from `manual` when the settings place them by hand) and the diagnostics about them. */
-  finish(manual: Region[]): { regions: Region[]; diagnostics: EngineDiagnostic[] } {
+  finish(manual: Region[]): { regions: Region[]; registration?: { codes: number[]; regions: Region[] }; diagnostics: EngineDiagnostic[] } {
     const manualPtr = writeManual(this.core, this.exports, manual);
     const length = this.core.check(this.exports.ls_scan_finish(this.handle, manualPtr, manual.length), 'scan finish');
     const r = this.result(length, 'scan finish result'), diagnostics = readDiagnostics(r);
-    return { regions: readFinished(this.core, this.exports, r, this.analysisWidth, this.analysisHeight, this.factor, manual), diagnostics };
+    const read = (manual: Region[]) =>
+      readFinished(this.core, this.exports, r, this.analysisWidth, this.analysisHeight, this.factor, manual);
+    const regions = read(manual);
+    if (!r.u8()) return { regions, diagnostics };
+    const codes = regions.map(() => r.u32());
+    return { regions, diagnostics, registration: { codes, regions: read([]) } };
   }
   private result(length: number, what: string): ByteReader {
     return takeResult(this.core, length, (out, n) => this.exports.ls_scan_take(this.handle, out, n), what);

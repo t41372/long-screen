@@ -786,3 +786,29 @@ Deno.test('storage: keepLatest keeps the newest print while it is recent, nothin
   assertEquals((await db.scan('project/', { limit: 1 })).length, 0);
   assertEquals((await db.scan('run/', { limit: 1 })).length, 0);
 });
+// A failed write of one edge's band (a quota error on the larger strip) must not lose the other edge's band staged in
+// the same batch: the session hands both over at once and does not stage them again, so the framed print would fall
+// back to the reference frame on the edge that was never written. The native host already skips only the failed band.
+Deno.test('engine: a failed write of one edge band still saves the other edge band of the same batch', async () => {
+  const scenario = buildScenario('phone'), db = new MemoryKV(), source = new ScenarioSource(scenario);
+  let failed = 0;
+  const flaky: KV = {
+    get: (k) => db.get(k),
+    delete: (k) => db.delete(k),
+    deleteMany: (k) => db.deleteMany(k),
+    scan: (p, o) => db.scan(p, o),
+    putMany: (r) => db.putMany(r),
+    put: (k, v) =>
+      k.includes('frame-band/') && k.endsWith('/top') && failed++ === 0 ? Promise.reject(new Error('QuotaExceededError')) : db.put(k, v),
+  };
+  const diagnostics: Diagnostic[] = [];
+  const engine = makeEngine(flaky, source, { framing: 'context' }, (d) => diagnostics.push(d));
+  const project = await engine.run();
+  assertEquals(project.status, 'complete', project.error);
+  assertEquals(failed > 0, true, 'the top band was written and failed');
+  assert(diagnostics.some((d) => d.code === 'PRESENTATION_REFERENCE_FAILED'));
+  const store = new Namespace(db, `run/${project.id}/`);
+  const bottom: string[] = [];
+  for await (const { key } of iterate(store, 'frame-band/')) if (key.endsWith('/bottom')) bottom.push(key);
+  assert(bottom.length > 0, 'the bottom band of the batch whose top write failed is saved');
+});

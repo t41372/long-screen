@@ -76,6 +76,9 @@ export interface Region {
   /** Candidate sticky blocks of a moving region, native pixels: blocks that stand still for part of the recording (a
    *  table of contents shown some of the time), excluded in the observations whose page motion does not explain them. */
   sticky?: Rect[];
+  /** A fixed region whose canvas takes no observation after this frame: a floating bar that was read from an earlier
+   *  view because the recording ends with it displaced or gone. Its ownership does not change. */
+  until?: number;
   /** A nested scroll container: the id of the region it scrolls inside. It shares that region's rect and atlas code
    *  and owns, frame by frame, only its footprint there. */
   parent?: string;
@@ -236,7 +239,15 @@ export interface CanvasMeta {
   lastTime: number;
   /** Set when this fragment was merged into another canvas by revisit evidence; it then holds no tiles of its own. */
   attachedTo?: string;
-  presentation?: { sourceCanvas: string; sourceRegion: Rect; referenceFrame: number; offset: Point; extension: string };
+  presentation?: {
+    sourceCanvas: string;
+    sourceRegion: Rect;
+    referenceFrame: number;
+    /** Native row count and actual pixel source. poseFrame records an initial edge confirmed by a later clean observation. */
+    bands?: Partial<Record<'top' | 'bottom', { frame: number; height: number; poseFrame?: number }>>;
+    offset: Point;
+    extension: string;
+  };
 }
 export interface Project {
   id: string;

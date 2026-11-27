@@ -693,10 +693,8 @@ export async function verifyFixed(
   }
   return { canvas: best, mismatched, covered, conflicts };
 }
-/** The window chrome of every framed print over `rect`, a band above the pane the print frames (where the print shows the
- *  reference chrome at its native position), against the reference frame drawn without the dynamic overlays: the chrome
- *  keeps the reference frame's moment, without the pointer that happened to be in it. Counts the pixels whose colour
- *  differs. */
+/** Compare a framed print's top or bottom chrome to the chosen observation with dynamic overlays removed.
+ *  Map the native rectangle to its edge in each print and count every differing colour. */
 export async function verifyFramedChrome(
   result: VerifiableRun,
   rect: { x: number; y: number; width: number; height: number },
@@ -706,16 +704,20 @@ export async function verifyFramedChrome(
   let canvases = 0, mismatched = 0, compared = 0;
   for (const canvas of result.canvases) {
     const pane = canvas.presentation?.sourceRegion;
-    if (canvas.kind !== 'presentation' || !pane || rect.y + rect.height > pane.y) {
-      continue;
-    }
-    const truth = renderFrame(fixedOnly, canvas.presentation!.referenceFrame).image;
+    if (canvas.kind !== 'presentation' || !pane) continue;
+    const reference = canvas.presentation!;
+    const top = rect.y + rect.height <= Math.max(pane.y, reference.bands?.top?.height ?? 0);
+    const bottom = rect.y >= Math.min(pane.y + pane.height, scenario.height - (reference.bands?.bottom?.height ?? 0));
+    if (!top && !bottom) continue;
+    const edge = top ? 'top' : 'bottom';
+    const offsetY = top ? 0 : canvas.bounds.height - scenario.height;
+    const truth = renderFrame(fixedOnly, reference.bands?.[edge]?.frame ?? reference.referenceFrame).image;
     canvases++;
     for await (const { value: t } of iterate<TileIndex>(store, `tile-index/${canvas.id}/0/`)) {
       const stored = (await store.get<StoredTile>(`tile/${canvas.id}/0/${t.x}_${t.y}`))!,
         pixels = await pngTileCodec.decode(stored.blob, size);
       for (let i = 0; i < size * size; i++) {
-        const x = t.x * size + (i % size), y = t.y * size + Math.floor(i / size);
+        const x = t.x * size + (i % size), y = t.y * size + Math.floor(i / size) - offsetY;
         if (x < rect.x || y < rect.y || x >= Math.min(rect.x + rect.width, pane.x + pane.width) || y >= rect.y + rect.height) {
           continue;
         }

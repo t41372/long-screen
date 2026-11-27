@@ -33,6 +33,9 @@ use crate::engine::compositor::{
     CompositeError, Compositor, CompositorDiagnostic, Frame, Placement, Step as CompositorStep,
 };
 use crate::engine::diagnostic::{Diagnostic, Severity, Value};
+use crate::engine::framing::edges::{
+    self, band_rows, touches_edge, BandSnapshot, EdgeCapture, FirstBand,
+};
 use crate::engine::overscroll::{self, Overscroll};
 use crate::engine::pose_graph::{PoseGraph, PoseGraphError};
 use crate::engine::tiles::{TileCache, TileKey};
@@ -81,6 +84,8 @@ pub struct RenderRegion {
     /// How many pixels each later atlas gives it, from that atlas's first frame on, ascending
     /// (`kernels::regions::RegionEpoch`); empty when one atlas serves the whole run.
     pub owned_epochs: Vec<(u32, f64)>,
+    /// A fixed region's canvas takes no observation after this frame (`kernels::regions::RegionOut::until`).
+    pub until: Option<u32>,
 }
 
 impl RenderRegion {
@@ -470,6 +475,7 @@ struct FrameJob {
 /// What the session knows about one fixed region's states over the run.
 struct FixedState {
     history: FixedHistory,
+    band_witnesses: [Option<FirstBand>; 2],
     /// Frames that placed the region, and those of them that settled some block into a new state.
     frames: u32,
     settled: u32,
@@ -510,6 +516,10 @@ pub struct RenderSession {
     events: Vec<Diagnostic>,
     job: Option<FrameJob>,
     overscroll: Overscroll,
+    edge_capture: Option<EdgeCapture>,
+    band_epoch: Option<usize>,
+    band_rows: [usize; 2],
+    ready_bands: Vec<BandSnapshot>,
 }
 
 impl RenderSession {
@@ -548,7 +558,81 @@ impl RenderSession {
             events: Vec::new(),
             job: None,
             overscroll: Overscroll::default(),
+            edge_capture: None,
+            band_epoch: None,
+            band_rows: [0; 2],
+            ready_bands: Vec::new(),
         }
+    }
+
+    /// Capture context only when the host will build framed prints.
+    pub fn enable_frame_bands(&mut self) {
+        if self.regions.iter().any(|r| {
+            edges::EDGES
+                .iter()
+                .any(|&e| touches_edge(r, e, self.width, self.height))
+        }) {
+            self.edge_capture = Some(EdgeCapture::default());
+            self.overscroll.enable_band_edges();
+        }
+    }
+
+    /// Completed strips to encode and store. A zero-height winner removes a previous strip.
+    pub fn take_bands(&mut self, finish: bool) -> Vec<BandSnapshot> {
+        if finish {
+            if let Some(c) = &mut self.edge_capture {
+                self.ready_bands.extend(c.finish());
+            }
+        }
+        std::mem::take(&mut self.ready_bands)
+    }
+
+    fn capture_bands(&mut self, job: &FrameJob, labels: &[u8]) -> Option<RenderStep> {
+        let capture = self.edge_capture.as_mut()?;
+        let frame = job.input.index;
+        let epoch = self
+            .regions
+            .first()?
+            .owned_epochs
+            .partition_point(|(start, _)| *start <= frame);
+        if self.band_epoch != Some(epoch) {
+            self.band_rows = band_rows(&self.regions, labels, self.width, self.height);
+            if frame == 0 {
+                capture.remember_initial(self.band_rows);
+            }
+            self.band_epoch = Some(epoch);
+        }
+        for d in &job.decisions {
+            let r = &self.regions[*self.region_index.get(&d.placement.layer)?];
+            if r.kind != RegionKind::Moving || d.skipped || d.placement.skipped() {
+                continue;
+            }
+            let rows = self.band_rows;
+            let pose = crate::kernels::overscroll::Pose {
+                frame,
+                x: js_round(d.placement.x) as i64,
+                y: js_round(d.placement.y) as i64,
+            };
+            let rgba = self
+                .ring
+                .get(frame as i64)
+                .map(|slot| self.ring.slots[slot].pixels.as_slice());
+            let Some(ready) = capture.observe(
+                &r.id,
+                &d.canvas_id,
+                pose,
+                self.overscroll.band_edges(&d.canvas_id),
+                self.overscroll.band_ends(&d.canvas_id),
+                rows,
+                self.width,
+                self.height,
+                rgba,
+            ) else {
+                return Some(RenderStep::NeedFrame(frame));
+            };
+            self.ready_bands.extend(ready);
+        }
+        None
     }
 
     /// Hands over a stored plan before the first frame is rendered: the session reads every plan's moving-region
@@ -576,9 +660,12 @@ impl RenderSession {
                 n + r.rect.width.ceil() * r.rect.height.ceil() * 4.0 + FixedHistory::bytes(r.rect)
             });
         let (w, h) = (self.width as f64, self.height as f64);
+        let band_bytes = self.edge_capture.as_ref().map_or(0., |_| {
+            edges::reserved_bytes(&self.regions, self.width, self.height)
+        });
         cache.configure_budget(
             memory_mb,
-            w * h * 5.0 + fixed_bytes + 8.0 * 1024.0 * 1024.0 + w * h * 4.0,
+            w * h * 5. + fixed_bytes + band_bytes + 8. * 1024. * 1024. + w * h * 4.,
         );
         let areas: Vec<(f64, f64)> = self
             .regions
@@ -774,6 +861,13 @@ impl RenderSession {
             } else {
                 state.history.first(limit)
             });
+            if let Some(first) = &state.first {
+                for w in state.band_witnesses.iter_mut().flatten() {
+                    let target = &first[w.range.clone()];
+                    w.verified = state.history.frame0()[w.range.clone()] != *target
+                        && w.confirms(target, limit);
+                }
+            }
             if dynamic && self.previous.contains_key(&region.id) {
                 regions.push(at);
             }
@@ -815,11 +909,31 @@ impl RenderSession {
             };
             if let (Some(first), Some(from)) = (&state.first, state.history.first_frame()) {
                 if from == frame {
-                    changed |= state.history.paint(first, rgba, width, height);
+                    changed |= state.history.paint_with(rgba, width, height, |i| {
+                        for w in state.band_witnesses.iter().flatten() {
+                            if w.range.contains(&i) {
+                                return if w.verified {
+                                    w.pixels[i - w.range.start]
+                                } else {
+                                    state.history.frame0()[i]
+                                };
+                            }
+                        }
+                        first[i]
+                    });
                 }
             }
         }
         changed
+    }
+
+    /// Actual observation used to remove a transient from a first-frame band.
+    pub fn initial_band_source(&self, bottom: bool) -> u32 {
+        self.states
+            .values()
+            .filter_map(|s| s.band_witnesses[usize::from(bottom)].as_ref())
+            .find(|w| w.verified)
+            .map_or(0, |w| w.frame)
     }
 
     fn run_finish(&mut self, io: &mut RenderIo) -> Result<RenderStep, RenderError> {
@@ -932,6 +1046,9 @@ impl RenderSession {
     fn run(&mut self, job: &mut FrameJob, io: &mut RenderIo) -> Result<RenderStep, RenderError> {
         loop {
             let Some(raw) = job.input.plan.placements.get(job.placement) else {
+                if let Some(need) = self.capture_bands(job, io.labels) {
+                    return Ok(need);
+                }
                 return Ok(RenderStep::Done(FrameOutcome {
                     observation: Observation {
                         frame: job.input.index,
@@ -980,8 +1097,14 @@ impl RenderSession {
                         return Ok(RenderStep::NeedMeta(canvas));
                     }
                     let region = &self.regions[self.region(&raw.layer)?];
+                    // Past a fixed region's `until`, the frame shows something other than the bar the region was
+                    // learned for (it sprang away, or was dismissed): the canvas keeps what it has, as it does
+                    // for a frame that repeats the one before.
                     let unchanged = job.input.plan.duplicate
-                        && self.previous.get(&raw.layer).is_some_and(|last| *last == p);
+                        && self.previous.get(&raw.layer).is_some_and(|last| *last == p)
+                        || region.kind == RegionKind::Fixed
+                            && region.until.is_some_and(|until| index > until)
+                            && self.fixed.contains_key(&region.id);
                     job.stage = if region.kind == RegionKind::Fixed && !unchanged {
                         Stage::Fixed(p)
                     } else {
@@ -1021,6 +1144,19 @@ impl RenderSession {
                             region.id.clone(),
                             FixedState {
                                 history: FixedHistory::new(region.rect),
+                                band_witnesses: edges::EDGES.map(|e| {
+                                    if self.edge_capture.is_some() && index == 0 {
+                                        FirstBand::new(
+                                            region,
+                                            e,
+                                            io.labels,
+                                            self.width,
+                                            self.height,
+                                        )
+                                    } else {
+                                        None
+                                    }
+                                }),
                                 frames: 0,
                                 settled: 0,
                                 first: None,
@@ -1033,6 +1169,18 @@ impl RenderSession {
                     self.previous.insert(raw.layer.clone(), p.clone());
                     if let Some(state) = self.states.get_mut(&raw.layer) {
                         state.frames += 1;
+                        if !state.history.closed()
+                            && self.regions[self.region_index[&raw.layer]]
+                                .owned_epochs
+                                .first()
+                                .is_none_or(|(start, _)| index < *start)
+                        {
+                            for w in state.band_witnesses.iter_mut().flatten() {
+                                let saved =
+                                    &self.fixed[&raw.layer][w.range.start * 4..w.range.end * 4];
+                                w.observe(index, unchanged, saved);
+                            }
+                        }
                     }
                     if !unchanged {
                         job.stage = Stage::Paint(Paint {

@@ -103,6 +103,8 @@ export class RunContext {
   /** Built once at the end of scan(), read by solve()/render()/Compositor for the rest of the run. Owns a
    *  core-resident label plane (`atlas.resident`); disposed exactly once, in run()'s finally. */
   atlas?: RegionAtlas;
+  /** Ordinary registration partition, when a floating footer changes ownership. Released at the end of solve. */
+  registration?: { atlas: RegionAtlas; regions: Region[]; codes: number[] };
   source: FrameSource;
   computer: AnalysisComputer;
   /** Integer analysis factor: analysis pixels × factor = native pixels, exactly. Provisional until scan() sees the

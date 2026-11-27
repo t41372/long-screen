@@ -23,6 +23,9 @@ mod cells;
 mod construct;
 mod crops;
 mod epochs;
+mod footer;
+mod margin;
+pub use footer::FooterOutlines;
 mod merge;
 mod sticky;
 #[cfg(test)]
@@ -57,6 +60,10 @@ pub struct FinishInput<'a> {
     pub cell: usize,
     pub informative_frames: f64,
     pub native_frames: f64,
+    pub footer_outlines: Option<&'a FooterOutlines>,
+    /// The frame of the latest informative view that showed the floating bar at its rims, when the host named
+    /// its frames ([`crate::engine::layers::RegionLearner::add_consecutive`]).
+    pub footer_shown_frame: Option<u32>,
     pub row_change: &'a [f64],
     pub col_change: &'a [f64],
     /// `Learner::col_moving`: per column, the informative frames in which it moved.
@@ -121,6 +128,9 @@ pub struct RegionOut {
     /// Candidate sticky blocks of a moving region, native pixels (`sticky::sticky_blocks`): blocks that stand still
     /// for part of the recording, which the solve pass occludes in the frames whose page motion does not explain them.
     pub sticky: Vec<Rect>,
+    /// A fixed region's canvas takes no observation after this frame: a floating bar read from an earlier view,
+    /// whose last view shows it displaced or gone (`footer::Footer::stops`). Ownership does not change.
+    pub until: Option<u32>,
 }
 
 #[inline]
@@ -159,13 +169,20 @@ pub fn finish(
     native_height: f64,
     factor: u32,
 ) -> Vec<RegionOut> {
+    finish_layouts(input, native_width, native_height, factor).0
+}
+
+/// Use the same scan evidence, top/bottom walks and divider cuts for both views. Only an accepted floating
+/// footer needs a second partition: it can absorb fixed islands or change which side panels meet the moving pane.
+pub fn finish_layouts(
+    input: &FinishInput<'_>,
+    native_width: f64,
+    native_height: f64,
+    factor: u32,
+) -> (Vec<RegionOut>, Option<Vec<RegionOut>>) {
     let width = input.width as i64;
     let height = input.height as i64;
-    let cell = input.cell as i64;
-    let cols = (width + cell - 1) / cell.max(1);
-    let rows = (height + cell - 1) / cell.max(1);
-    let reference = input.reference.as_ref();
-    let mut bands = detect_bands(
+    let bands = detect_bands(
         width,
         height,
         input.informative_frames,
@@ -174,11 +191,53 @@ pub fn finish(
         (input.pixel_fixed, input.pixel_moving),
         input.col_moving,
         input.col_mean,
-        reference,
+        input.reference.as_ref(),
         native_width,
         native_height,
         factor as f64,
+        input.footer_outlines.map(|outlines| (outlines, input.cell)),
     );
+    let vertical_cut = strongest_cut(input.col_gain, input.informative_frames);
+    let horizontal_cut = strongest_cut(input.horizontal_gain, input.informative_frames);
+    let partition = |bands| {
+        partition(
+            input,
+            native_width,
+            native_height,
+            factor,
+            bands,
+            vertical_cut,
+            horizontal_cut,
+        )
+    };
+    let mut ownership = partition(bands.ownership);
+    if bands.footer_stops {
+        // The frames after the view the bar was read from show it displaced or gone: its canvas stops there.
+        if let Some(bar) = ownership
+            .iter_mut()
+            .find(|r| r.kind == Kind::Fixed && r.band_side == Some(2))
+        {
+            bar.until = input.footer_shown_frame;
+        }
+    }
+    (ownership, bands.registration.map(partition))
+}
+
+fn partition(
+    input: &FinishInput<'_>,
+    native_width: f64,
+    native_height: f64,
+    factor: u32,
+    mut bands: Bands,
+    vertical_cut: i64,
+    horizontal_cut: i64,
+) -> Vec<RegionOut> {
+    let width = input.width as i64;
+    let height = input.height as i64;
+    let cell = input.cell as i64;
+    let cols = (width + cell - 1) / cell.max(1);
+    let rows = (height + cell - 1) / cell.max(1);
+    let reference = input.reference.as_ref();
     // Only with the row votes and the middle-of-row change: the frozen TS oracle has neither, and its band edges stay
     // the change test's.
     if let (Some(_), Some(middle)) = (input.row_fixed, input.native_row_middle) {
@@ -193,8 +252,6 @@ pub fn finish(
             factor as f64,
         );
     }
-    let vertical_cut = strongest_cut(input.col_gain, input.informative_frames);
-    let horizontal_cut = strongest_cut(input.horizontal_gain, input.informative_frames);
     let mut ds = union_find_cells(
         cols,
         rows,

@@ -229,6 +229,7 @@ pub extern "C" fn ls_render_new(input: u32, len: u32) -> i32 {
                     owned_epochs: (0..c.u32()?)
                         .map(|_| Some((c.u32()?, c.f64()?)))
                         .collect::<Option<_>>()?,
+                    until: c.u32()?.checked_sub(1),
                 })
             })
             .collect::<Option<_>>()?;
@@ -260,8 +261,12 @@ pub extern "C" fn ls_render_new(input: u32, len: u32) -> i32 {
     if config.width == 0 || config.height == 0 || config.factor <= 0 {
         return STATUS_BAD_ARGUMENT;
     }
+    let mut session = RenderSession::new(config);
+    if c.bool() == Some(true) {
+        session.enable_frame_bands();
+    }
     handles().insert(Session {
-        session: RenderSession::new(config),
+        session,
         out: Vec::new(),
     })
 }
@@ -465,6 +470,34 @@ pub extern "C" fn ls_render_frame_slot(handle: u32, index: u32, out: u32) -> i32
     let ptr = s.session.frame_slot(index).as_mut_ptr() as usize as u32;
     dst.copy_from_slice(&ptr.to_le_bytes());
     STATUS_OK
+}
+
+#[no_mangle]
+pub extern "C" fn ls_render_initial_band_source(handle: u32, bottom: u32) -> i32 {
+    handles().get(handle).map_or(STATUS_BAD_ARGUMENT, |s| {
+        s.session.initial_band_source(bottom != 0) as i32
+    })
+}
+/// Encodable full-width strips flushed by a canvas change, or by the end of render.
+#[no_mangle]
+pub extern "C" fn ls_render_bands(handle: u32, finish: u32) -> i32 {
+    call(handle, 0, 0, |s, _, out| {
+        for b in s.take_bands(finish != 0) {
+            out.str(&b.canvas);
+            out.u8(b.edge as u8);
+            out.u32(b.frame);
+            out.u32(b.rows as u32);
+            out.u32(b.initial_rows as u32);
+            out.bool(b.settled_at.is_some());
+            if let Some((x, y)) = b.settled_at {
+                out.f64(x as f64);
+                out.f64(y as f64);
+                out.bool(b.page_end);
+            }
+            out.blob(&b.rgba);
+        }
+        Some(STATUS_OK)
+    })
 }
 
 /// Ends the run's fixed regions after the last frame (`RenderSession::begin_finish`): 1 when the session has a

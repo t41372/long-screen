@@ -1,3 +1,5 @@
+import { TileStore } from '../../src/storage/tiles.ts';
+import { rasterRows } from '../../src/export/png.ts';
 import { assert, assertEquals } from '@std/assert';
 import { fromFileUrl } from '@std/path';
 import { buildScenario, SCENARIO_NAMES } from '../../src/synthetic/scenarios.ts';
@@ -71,6 +73,37 @@ async function checkResult(name: string, scenario: Scenario, result: RunResult):
   assert(result.memory.peakResidentTiles <= result.memory.tileCacheLimit, `${name}: tile cache exceeded`);
   if (e.factor !== undefined) {
     assertEquals(result.engine.factor, e.factor, `${name}: analysis factor`);
+  }
+  for (const band of e.framedBands ?? []) {
+    const print = result.canvases.find((c) => c.kind === 'presentation' && c.fragment === 0);
+    assert(print, `${name}: missing framed print`);
+    assertEquals(print.bounds.width, scenario.width);
+    const truth = renderFrame(scenario, band.frame).image;
+    const bottom = band.edge === 'bottom';
+    const rect = { x: 0, y: bottom ? print.bounds.height - band.height : 0, width: scenario.width, height: band.height };
+    let sourceY = bottom ? scenario.height - band.height : 0, holes = 0, mismatched = 0;
+    const tiles = new TileStore(result.store, result.tileSize);
+    try {
+      for await (const row of rasterRows(tiles, print.id, rect)) {
+        const start = sourceY++ * scenario.width * 4;
+        for (let i = 0; i < row.length; i += 4) {
+          if (!row[i + 3]) holes++;
+          if (
+            row[i] !== truth.data[start + i] || row[i + 1] !== truth.data[start + i + 1] ||
+            row[i + 2] !== truth.data[start + i + 2] || row[i + 3] !== truth.data[start + i + 3]
+          ) mismatched++;
+        }
+      }
+    } finally {
+      tiles.free();
+    }
+    assertEquals(sourceY, bottom ? scenario.height : band.height, `${name}: every declared band row was compared`);
+    assertEquals({ holes, mismatched }, { holes: 0, mismatched: 0 }, `${name}: framed ${band.edge} vs source frame ${band.frame}`);
+    assertEquals(
+      print.presentation?.bands?.[band.edge],
+      { frame: band.frame, height: band.height },
+      `${name}: native ${band.edge} band extent and moment`,
+    );
   }
   // Content-agnostic bookkeeping check: every canvas with tiles must have a level-0 tile-index whose row count matches
   // its own tileCount, and whose recomputed covered-bit total matches its own observedPixels. Covers moving, fixed and
@@ -277,7 +310,7 @@ async function checkResult(name: string, scenario: Scenario, result: RunResult):
             `${name}/${overlay.id}: a static band reported temporal conflicts (${f.conflicts})`,
           );
         } else {
-          // The framed print keeps the reference frame's chrome, without the pointer that was in it.
+          // Compare the bar at the edge's chosen observation, with the dynamic pointer removed.
           const chrome = await verifyFramedChrome(result, rect);
           assert(chrome.canvases > 0 && chrome.compared > 0, `${name}/${overlay.id}: no framed print shows the band`);
           assertEquals(chrome.mismatched, 0, `${name}/${overlay.id}: the framed print's chrome differs from its reference frame`);

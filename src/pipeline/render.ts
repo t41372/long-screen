@@ -78,9 +78,18 @@ export class RenderPass {
       noise: ctx.noise,
       regions: ctx.regions.map((r) => {
         const code = atlas.code(r);
-        return { id: r.id, kind: r.kind, rect: r.rect, code, ownedPixels: atlas.count(code), ownedEpochs: atlas.owned(code) };
+        return {
+          id: r.id,
+          kind: r.kind,
+          rect: r.rect,
+          code,
+          ownedPixels: atlas.count(code),
+          ownedEpochs: atlas.owned(code),
+          until: r.until,
+        };
       }),
       attachments,
+      framing: ctx.project.settings.framing === 'context',
     });
     // Every stored plan, for where each canvas's page ends (elastic overscroll).
     const plans: { index: number; plan: FramePlan }[] = [];
@@ -235,9 +244,46 @@ export class RenderPass {
       await ctx.diagnostics.emit(prefixOnly('ANALYSIS_PREFIX_ONLY', 'render', ctx.project.renderedFrames, error));
     }
   }
-  /** The framed print's chrome is the reference frame: the session paints the fixed regions' first frame without
-   * transients over it (a pointer parked in a toolbar in frame 0), and the row is stored again. Presentation only:
-   * a failure is the same warning a failed reference write is at scan time. */
+  /** Each band is written on its own: the session hands over a batch once and does not stage it again, so one failed
+   * write (a quota error on the larger strip) must not lose the other edge's band, as in the native host. */
+  private async saveBands(finish: boolean): Promise<void> {
+    if (this.ctx.project.settings.framing !== 'context') return;
+    for (const { canvas, edge, frame, height, initialHeight, settledAt, rgba } of this.session.takeBands(finish)) {
+      const key = `frame-band/${canvas}/${edge}`;
+      try {
+        if (!height) {
+          await this.ctx.store.delete(key);
+          continue;
+        }
+        const image = rgba.length
+          ? new Blob([
+            await encodeRGBA({
+              data: new Uint8ClampedArray(rgba.buffer),
+              width: this.ctx.source.info.width,
+              height: rgba.length / (4 * this.ctx.source.info.width),
+            }),
+          ], {
+            type: 'image/png',
+          })
+          : undefined;
+        await this.ctx.store.put(key, {
+          frame,
+          height,
+          ...(initialHeight !== height && { initialHeight }),
+          ...(settledAt && { settledAt }),
+          ...(image && { image }),
+        });
+      } catch (error) {
+        await this.ctx.diagnostics.emit({
+          code: 'PRESENTATION_REFERENCE_FAILED',
+          severity: 'warning',
+          message: String(error),
+          action: t('diag.PRESENTATION_REFERENCE_FAILED.action'),
+        });
+      }
+    }
+  }
+  /** Save the initial window context after fixed-region transient repair. `saveBands` stores the strips from other poses. */
   private async patchReference(): Promise<void> {
     const ctx = this.ctx;
     if (ctx.project.settings.framing !== 'context') return;
@@ -246,8 +292,11 @@ export class RenderPass {
       if (!reference) return;
       const image = await decodePNG(new Uint8Array(await reference.image.arrayBuffer()));
       if (!this.session.patchReference(image.data, image.width, image.height, reference.frame)) return;
+      const topFrame = this.session.initialBandSource(false), bottomFrame = this.session.initialBandSource(true);
       await ctx.store.put('frame-reference', {
         frame: reference.frame,
+        ...(topFrame && { topFrame }),
+        ...(bottomFrame && { bottomFrame }),
         image: new Blob([await encodeRGBA(image)], { type: 'image/png' }),
       });
     } catch (error) {
@@ -280,6 +329,7 @@ export class RenderPass {
         return;
       }
       const { observation, latest } = await this.composite(frame, plan, prevImage, nextImage);
+      await this.saveBands(false);
       // Every decoded observation has a durable placement and a pixel contribution ledger.
       this.pendingObservations.push({ key: `observation/${pad(frame.index)}`, value: observation });
       if (this.pendingObservations.length >= 32) {
@@ -382,6 +432,7 @@ export class RenderPass {
       if (this.ctx.project.renderedFrames && !this.storageFailed) {
         await this.finishFixed();
         await this.patchReference();
+        await this.saveBands(true);
       }
     } finally {
       try {

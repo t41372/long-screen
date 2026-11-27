@@ -264,7 +264,45 @@ pub extern "C" fn ls_framing_reference(
     }
 }
 
-/// One stored level-0 tile-index row of the source canvas.
+/// Choose an edge strip; returns one when accepted, zero for the initial reference.
+#[no_mangle]
+pub extern "C" fn ls_framing_band(
+    handle: u32,
+    side: u32,
+    rows: u32,
+    initial_rows: u32,
+    x: f64,
+    y: f64,
+    end: u32,
+    rgba: u32,
+    len: u32,
+) -> i32 {
+    use long_screen::engine::framing::edges::Edge;
+    let Some(s) = framings().get(handle) else {
+        return STATUS_BAD_ARGUMENT;
+    };
+    let edge = match side {
+        0 => Edge::Top,
+        1 => Edge::Bottom,
+        _ => return STATUS_BAD_ARGUMENT,
+    };
+    // SAFETY: host buffer, bounds checked; a frame-zero strip has no payload.
+    let Some(pixels) = (unsafe { slice(rgba, len as usize) }) else {
+        return STATUS_BAD_ARGUMENT;
+    };
+    match s.session.band(
+        edge,
+        rows as usize,
+        initial_rows as usize,
+        pixels.to_vec(),
+        (x.is_finite() && y.is_finite()).then_some((x as i64, y as i64)),
+        end != 0,
+    ) {
+        Ok(used) => i32::from(used),
+        Err(e) => status(e),
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn ls_framing_index(handle: u32, x: i32, y: i32, observed: f64) -> i32 {
     let Some(s) = framings().get(handle) else {
@@ -341,6 +379,9 @@ pub extern "C" fn ls_framing_step(handle: u32, tiles_handle: u32, now: f64) -> i
                 w.f64(v);
             }
             w.u32(f.reference_frame);
+            for rows in f.band_rows {
+                w.u32(rows as u32);
+            }
             w.f64(f.offset_x);
             w.f64(f.offset_y);
             w.f64(f.tile_count as f64);

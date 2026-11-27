@@ -340,6 +340,8 @@ export interface CoreExports {
   ls_render_provide_meta(handle: number, input: number, len: number): number;
   ls_render_frame_slot(handle: number, index: number, out: number): number;
   ls_render_cancel(handle: number, compositor: number): void;
+  ls_render_initial_band_source(handle: number, bottom: number): number;
+  ls_render_bands(handle: number, finish: number): number;
   ls_render_begin_finish(handle: number): number;
   ls_render_patch_reference(handle: number, rgba: number, width: number, height: number, frame: number): number;
   ls_render_meta(handle: number, input: number, len: number): number;
@@ -511,6 +513,17 @@ export interface CoreExports {
   ls_framing_new(input: number, len: number, ignore: number, ignoreCount: number): number;
   ls_framing_free(handle: number): void;
   ls_framing_reference(handle: number, frame: number, rgba: number, width: number, height: number): number;
+  ls_framing_band(
+    handle: number,
+    side: number,
+    rows: number,
+    initialRows: number,
+    x: number,
+    y: number,
+    end: number,
+    rgba: number,
+    len: number,
+  ): number;
   ls_framing_index(handle: number, x: number, y: number, observed: number): number;
   ls_framing_step(handle: number, tiles: number, now: number): number;
   ls_framing_take(handle: number, out: number, len: number): number;

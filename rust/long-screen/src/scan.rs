@@ -190,6 +190,9 @@ pub fn region_js(r: &RegionOut, mask: bool) -> Js {
             Js::Arr(r.sticky.iter().map(|&s| rect(s)).collect()),
         );
     }
+    if let Some(until) = r.until {
+        o.set("until", until);
+    }
     Js::Obj(o)
 }
 
@@ -379,6 +382,11 @@ fn finish(
     let atlas = crate::engine::layers::label_atlas_epochs(&done.regions, width, height)
         .ok_or("Too many regions for the pixel atlas.")?;
     ctx.atlas = Some(atlas);
+    if let Some(layout) = done.registration {
+        let atlas = crate::engine::layers::label_atlas_epochs(&layout.regions, width, height)
+            .ok_or("Too many regions for the registration atlas.")?;
+        ctx.registration = Some((layout, atlas));
+    }
     ctx.project_regions = Js::Arr(done.regions.iter().map(|r| region_js(r, false)).collect());
     let rows = Js::Arr(done.regions.iter().map(|r| region_js(r, true)).collect());
     ctx.put("regions", rows);

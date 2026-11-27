@@ -232,9 +232,10 @@ class ScanPass {
     const { width, height } = this.ctx.source.info;
     // A run that analysed no frame has no session yet; an empty one still reports the layout diagnostics.
     this.session ??= this.ctx.scan = core().scanSession(width, height, this.ctx.factor);
-    const { regions, diagnostics } = this.session.finish(this.ctx.project.settings.regions);
+    const { regions, diagnostics, registration } = this.session.finish(this.ctx.project.settings.regions);
     this.ctx.regions = regions;
     this.ctx.atlas = new RegionAtlas(this.ctx.regions, width, height);
+    if (registration) this.ctx.registration = { ...registration, atlas: new RegionAtlas(registration.regions, width, height) };
     this.ctx.project.regions = this.ctx.regions.map(({ mask: _mask, ...r }) => r);
     await this.ctx.store.put('regions', this.ctx.regions);
     for (const diagnostic of diagnostics) await this.ctx.diagnostics.emit(hostDiagnostic(diagnostic));

@@ -4,6 +4,10 @@
 
 `manifest.json` 保存项目、设置、媒体尺寸 / 名称 / 字节数、各画布原生坐标边界。每个独立画布有自己的坐标原点；fragment 之间没有声明空间邻接关系。bounds 是外接矩形，不是“全部被观察”的保证。
 
+呈现画布可带 `presentation.bands`。其中 `top`、`bottom` 分别记录 `height`（原生行数）和实际像素来源 `frame`（从 0 起）；若初始横栏用一次完整观察去掉瞬态，`poseFrame: 0` 另记对应的起始位姿。没有这些字段的旧结果沿用原参照帧。内部 `frame-band/<canvas>/<edge>` 行缓存候选帧号和栏高；若与初始栏高不同，另存 `initialHeight`。在确认的停留边界上，`settledAt` 记录该帧的原生画布位姿，用来验证栏与正文是否重叠；若这一边界是从页面回弹读出的页面尽头，另带 `end: true`，呈现画布止于这次停留的视图，越过它的画布行（只在页面被拉过尽头时看到）由栏覆盖。没有 `end` 的旧缓存仍按逐像素重叠验证。条带图像可多带靠正文的一行，用来检验它与两侧既有界面能否接上，该行不计入栏高。没有这行的旧缓存沿用当时的选择。若接缝不连续，最终 `presentation.bands` 记录实际沿用的初始来源和栏高。ZIP 直接保存已合成的画布瓦片。
+
+内部 `frame-reference` 行保存初始参照的 `frame`（从 0 起）和 PNG `image`。若一次完整观察证实了初始横栏去除瞬态后的外观，可选的 `topFrame`、`bottomFrame` 分别记录该侧实际采用的帧号。缺省时使用参照帧本身。呈现画布只声明合成后仍由选定观察提供的连续外缘行；移动页覆盖的行不计入 `presentation.bands` 的高度。
+
 瓦片 PNG 现在由 Rust 核心里的 `png` crate（`=0.18.1`，及其传递依赖 fdeflate/flate2/miniz_oxide/crc32fast）编码，取代了此前手写的 Sub filter + 浏览器 `CompressionStream` + 手写 JS CRC32 表。这只改变编码器实现，PNG 字节流本身仍是标准、可被任意 PNG 阅读器打开；换编码器之后新写出的瓦片字节可能与旧版本不同（比如 filter 选择的启发式），但解码出的像素完全相同——比较两次运行是否等价时用 `--pixels`（`deno task fingerprint`）或 `--verify-tiles`（`benchmark-pipeline.ts`）的解码像素哈希，不要直接比较 PNG 字节。
 
 ```text
@@ -68,9 +72,13 @@ worldY = tileY * tileSize + inTileY
 
 `regions.json` 是自动分层与手动区域的最终记录：每条 `Region` 包含 kind、rect、可选 crop/solid，以及归属掩码——`mask` 以 base64 编码（不是 jsonl 惯用的数字数组），配 `maskWidth`/`maskHeight`（掩码本身的像素尺寸）与 `factor`（原生→分析坐标的整数缩放，查表用 `floor(x/factor)`，不是四舍五入的比例）。运动区域可另带 `sticky`：候选黏性块的原生像素矩形列表（只在部分时间钉在屏幕上的面板，如只在部分帧出现的目录），求解时每一帧只在页面运动解释不了这块时把它当遮挡；没有候选块时不写这个键。
 
+浮在页面上的底栏按固定区域写入 `regions.json`。求解用到的底栏识别前的正文矩形和标签只在扫描与求解之间传递。导出的区域记录描述各画布实际拥有的像素。
+
 求解阶段找到的嵌套滚动容器（`NESTED_LAYER_FOUND`）作为一条额外的区域记录排在最后：它是父区域记录的副本（同样的 rect 与掩码，没有 `epochs` 和 `sticky`），换了 `id`、`name`，多两个字段：`parent` 是父区域的 id，`nest` 是 `{ canvas, footprint, open }`——容器在父区域画布 `canvas` 上的范围（原生像素）和碰到区域边缘、可能延伸出去的边（1 左、2 右、4 上、8 下）。它没有自己的像素：每一帧它占的是父区域在 `footprint` 减去父区域位姿、裁到区域里的那一块屏幕矩形，这一块记在父区域那一帧 placement 的 `occlusions` 里（父区域在那里不合成），容器自己的 placement 则把这块以外都记成 `occlusions`。父区域长图里容器的位置放的是容器某一个自身滚动状态的样子：属于那个状态的帧，父区域的 `occlusions` 不含这一块（`rust/long-screen/src/kernels/track/nested.rs::Moments`）。容器有自己的画布（`layer` 是它的 id）。只有容器自己那一遍确认过的容器才写进来；没确认的还给父区域，记录里没有它。
 
 区域的归属可以随时间变（`epochs`，可选，只在有变化时出现）：`[{ from, exclusions }]` 按 `from` 升序，表示从第 `from` 帧起，这个区域在自己的 `exclusions` 之外再排除这些矩形，直到它的下一个时期开始；第一个时期之前没有额外排除。区域的 `rect` 整段不变，变的只是它拥有哪些像素——例如地址栏收起：栏的下半截在收起前属于栏，收起后属于页面。所有遍都按帧取对应时期的归属（`rust/long-screen/src/kernels/regions/epochs.rs`）。没有 `epochs` 的区域整段归属不变，与这个字段出现之前的记录完全相同。
+
+固定区域可带 `until`（可选）：一个帧号，表示这块区域的画布不再采用这一帧之后的观察。只在一种情况下出现：浮动底栏是从较早的一帧读出来的，而录屏结束时它被挪开或不见了（例如停在整窗回弹的中途）。归属不变，图集和带外框的成品都不受它影响。键排在 `epochs`、`sticky` 之后。
 
 ## 时间与诊断
 

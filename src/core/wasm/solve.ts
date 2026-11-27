@@ -17,6 +17,8 @@ import type { VotingRecord, VotingVerdict } from './voting.ts';
  *  pose on the container's canvas frame by frame (null where the parent was elsewhere). */
 export interface SolveRegionInput {
   region: Region;
+  /** Registration shape for this ownership region, when the two differ. */
+  support?: Region;
   code: number;
   parentPoses?: ({ x: number; y: number } | null)[];
 }
@@ -265,16 +267,22 @@ export function solveSession(
   options: { width: number; height: number; factor: number; radius: number; noise: number; regions: SolveRegionInput[] },
 ): SolveSessionState {
   const { width, height, factor, radius, noise, regions } = options;
-  const w = new ByteWriter().u32(width).u32(height).u32(factor).i32(radius).f64(noise).u32(regions.length);
-  for (const { region, code, parentPoses } of regions) {
-    w.str(region.id).str(region.name).str(region.kind).bool(region.kind === 'moving').bool(!!region.unassigned).u8(code);
-    w.u32(region.epochs?.length ?? 0);
-    for (const epoch of region.epochs ?? []) {
+  const shapes = regions.map((r) => r.support ?? r.region);
+  const voting = regions.some((r) => r.support && !r.region.nest)
+    ? regions.filter((r) => r.region.kind === 'moving' && r.code !== 0 && !r.region.nest).map((r) => r.region)
+    : [];
+  shapes.push(...voting);
+  const w = new ByteWriter().u32(width).u32(height).u32(factor).i32(radius).f64(noise).u32(regions.length).u32(voting.length);
+  for (const { region, support = region, code, parentPoses } of regions) {
+    const epochs = region.nest ? undefined : support.epochs, sticky = region.nest ? undefined : support.sticky;
+    w.str(region.id).str(region.name).str(region.kind).bool(region.kind === 'moving' && code !== 0).bool(!!region.unassigned).u8(code);
+    w.u32(epochs?.length ?? 0);
+    for (const epoch of epochs ?? []) {
       w.u32(epoch.from).u32(epoch.exclusions.length);
       for (const e of epoch.exclusions) w.f64(e.x).f64(e.y).f64(e.width).f64(e.height);
     }
-    w.u32(region.sticky?.length || 0);
-    for (const s of region.sticky || []) w.f64(s.x).f64(s.y).f64(s.width).f64(s.height);
+    w.u32(sticky?.length || 0);
+    for (const s of sticky || []) w.f64(s.x).f64(s.y).f64(s.width).f64(s.height);
     const nest = region.nest && parentPoses ? region.nest : undefined;
     w.bool(!!nest);
     if (nest) {
@@ -283,14 +291,14 @@ export function solveSession(
       for (const p of parentPoses!) w.bool(!!p).f64(p?.x ?? 0).f64(p?.y ?? 0);
     }
   }
-  const sizes: number[] = [regions.length * VOTING_REGION_BYTES];
-  for (const { region: r } of regions) {
+  const sizes: number[] = [shapes.length * VOTING_REGION_BYTES];
+  for (const r of shapes) {
     sizes.push((r.exclusions?.length || 0) * 32, r.crop ? 32 : 0, r.mask && !r.solid ? r.mask.byteLength : 0);
   }
   const [ptr, len, base, ...rest] = w.place(core, sizes);
-  regions.forEach(({ region }, i) => {
+  shapes.forEach((r, i) => {
     const [exclusions, crop, mask] = rest.slice(i * 3, i * 3 + 3);
-    writeRegionDescriptor(exports, base, i * VOTING_REGION_BYTES, region, exclusions, crop, mask);
+    writeRegionDescriptor(exports, base, i * VOTING_REGION_BYTES, r, exclusions, crop, mask);
   });
   const handle = core.check(exports.ls_solve_new(ptr, len, base), 'solve session');
   return new SolveSessionState(core, exports, handle, width, height);

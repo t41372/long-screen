@@ -48,6 +48,11 @@ pub fn informative(field: &Field<'_>) -> bool {
             .any(|m| norm(m) > 1.0 && m.confidence > 0.3)
 }
 
+/// The scan votes for one explanation only when its gray error beats the other by over six levels.
+pub(crate) fn wins_pixel_vote(error: i32, other: i32) -> bool {
+    error + 6 < other
+}
+
 pub struct Learner {
     pub width: usize,
     pub height: usize,
@@ -90,6 +95,8 @@ pub struct Learner {
     /// as many as the other way) — where the moving page started below whatever stays on top in that frame. `None`
     /// without a moving model or such a row. `regions::band_collapse` reads it frame by frame.
     pub last_top_moving: Option<u32>,
+    /// Displacement used for the latest informative pair's per-pixel votes.
+    pub(crate) last_page_step: Option<(i32, i32)>,
 }
 
 impl Learner {
@@ -125,6 +132,7 @@ impl Learner {
             native_col_mean: Vec::new(),
             native_frames: 0,
             last_top_moving: None,
+            last_page_step: None,
             native_width: 0,
             native_height: 0,
         }
@@ -251,10 +259,12 @@ impl Learner {
             }
         }
         self.last_top_moving = None;
+        self.last_page_step = None;
         if let Some(moving) = moving {
             let (mut fixed_votes, mut moving_votes) = (vec![0u32; height], vec![0u32; height]);
             let dx = crate::kernels::geometry::js_round(moving.x) as i64;
             let dy = crate::kernels::geometry::js_round(moving.y) as i64;
+            self.last_page_step = Some((dx as i32, dy as i32));
             let (w, h) = (width as i64, height as i64);
             for y in 2..(h - 2).max(2) {
                 let mut x = 2i64;
@@ -267,12 +277,12 @@ impl Learner {
                     let stationary = (prev[i] as i32 - current[i] as i32).abs();
                     let motion =
                         (prev[((y + dy) * w + x + dx) as usize] as i32 - current[i] as i32).abs();
-                    if stationary + 6 < motion {
+                    if wins_pixel_vote(stationary, motion) {
                         self.row_fixed[y as usize] += 1.0;
                         self.pixel_fixed[i] += 1.0;
                         fixed_votes[y as usize] += 1;
                     }
-                    if motion + 6 < stationary {
+                    if wins_pixel_vote(motion, stationary) {
                         self.row_moving[y as usize] += 1.0;
                         self.pixel_moving[i] += 1.0;
                         moving_votes[y as usize] += 1;

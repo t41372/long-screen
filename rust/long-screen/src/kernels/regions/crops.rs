@@ -122,7 +122,9 @@ pub fn compute_native_edges(
     } else {
         0
     };
-    let native_bottom = if let Some(edge) = bands.bar_edge.1 {
+    let native_bottom = if let Some(edge) = bands.inset_bottom {
+        edge as i64
+    } else if let Some(edge) = bands.bar_edge.1 {
         steepest_edge(
             native_row_change,
             edge,

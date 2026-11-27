@@ -24,6 +24,43 @@ pub struct ManualRegion {
     pub rect: Rect,
 }
 
+/// The ordinary cell partition used only during registration. Each ownership region points to the ordinary
+/// moving component with the most shared analysis pixels. Zero means it has no moving support.
+pub struct RegistrationLayout {
+    pub regions: Vec<RegionOut>,
+    pub codes: Vec<usize>,
+}
+
+impl RegistrationLayout {
+    fn new(regions: Vec<RegionOut>, owners: &[RegionOut]) -> Self {
+        let code_for = |owner: &RegionOut| {
+            let Some(mask) = owner.mask.as_ref().filter(|_| owner.kind == Kind::Moving) else {
+                return 0;
+            };
+            let (mut most_shared, mut code) = (0, 0);
+            for (i, region) in regions.iter().enumerate() {
+                let Some(other) = region.mask.as_ref().filter(|_| region.kind == Kind::Moving)
+                else {
+                    continue;
+                };
+                let shared = mask
+                    .iter()
+                    .zip(other)
+                    .filter(|(a, b)| **a != 0 && **b != 0)
+                    .count();
+                // On equal support keep the first component, just as the atlas gives its first region priority.
+                if shared > most_shared {
+                    most_shared = shared;
+                    code = i + 1;
+                }
+            }
+            code
+        };
+        let codes = owners.iter().map(code_for).collect();
+        Self { regions, codes }
+    }
+}
+
 /// A native RGBA frame the learner keeps a copy of.
 struct NativeFrame {
     data: Vec<u8>,
@@ -35,6 +72,10 @@ struct NativeFrame {
 pub struct RegionLearner {
     learner: Learner,
     reference: Option<NativeFrame>,
+    footer_outlines: regions::FooterOutlines,
+    /// The frame of the latest informative view that showed the floating bar at its rims, where
+    /// `add_consecutive` named the frames: the view `footer_outlines` keeps once a later one replaces it.
+    footer_shown_frame: Option<u32>,
     /// Per consecutive informative pair: the later frame and the analysis row where the moving page started at the
     /// top (`Learner::last_top_moving`), for `regions::band_collapse`.
     top_series: Vec<(u32, u32)>,
@@ -46,6 +87,8 @@ impl RegionLearner {
         RegionLearner {
             learner: Learner::new(width, height),
             reference: None,
+            footer_outlines: Default::default(),
+            footer_shown_frame: None,
             top_series: Vec::new(),
         }
     }
@@ -67,19 +110,34 @@ impl RegionLearner {
         native: Option<(&[u8], &[u8], usize, usize)>,
     ) -> bool {
         let informative = self.learner.add(field, prev, current, native);
-        if let (true, Some((_, frame, width, height))) = (informative, native) {
-            match &mut self.reference {
-                Some(r) if r.width == width && r.height == height => r.data.copy_from_slice(frame),
-                slot => {
-                    *slot = Some(NativeFrame {
-                        data: frame.to_vec(),
-                        width,
-                        height,
-                    })
-                }
-            }
+        if !informative {
+            return false;
         }
-        informative
+        if let Some((_, frame, width, height)) = native {
+            // The view being replaced showed the floating footer: the footer keeps it, in case the recording stops
+            // while the bar is moved or covered.
+            if let Some(r) = self
+                .reference
+                .as_mut()
+                .filter(|_| self.footer_outlines.last_shows())
+            {
+                self.footer_outlines.keep(&mut r.data);
+            }
+            let factor = (width / self.learner.width.max(1)).max(1);
+            self.footer_outlines
+                .observe(frame, width, height, factor, self.learner.cell);
+            let r = self.reference.get_or_insert_with(|| NativeFrame {
+                data: Vec::new(),
+                width,
+                height,
+            });
+            r.data.clear();
+            r.data.extend_from_slice(frame);
+            (r.width, r.height) = (width, height);
+        }
+        self.footer_outlines
+            .observe_margin(prev, current, &self.learner);
+        true
     }
 
     /// [`RegionLearner::add`] for the pair of consecutive frames ending at `frame`, which also records where the
@@ -96,6 +154,9 @@ impl RegionLearner {
         if let (true, Some(row)) = (informative, self.learner.last_top_moving) {
             self.top_series.push((frame, row));
         }
+        if informative && native.is_some() && self.footer_outlines.last_shows() {
+            self.footer_shown_frame = Some(frame);
+        }
         informative
     }
 
@@ -109,15 +170,29 @@ impl RegionLearner {
         manual: &[ManualRegion],
         factor: u32,
     ) -> Vec<RegionOut> {
+        self.finish_layouts(native_width, native_height, manual, factor)
+            .0
+    }
+
+    pub fn finish_layouts(
+        &self,
+        native_width: f64,
+        native_height: f64,
+        manual: &[ManualRegion],
+        factor: u32,
+    ) -> (Vec<RegionOut>, Option<RegistrationLayout>) {
         let l = &self.learner;
         if !manual.is_empty() {
-            return manual_regions(
-                manual,
-                l.width,
-                l.height,
-                native_width,
-                native_height,
-                factor,
+            return (
+                manual_regions(
+                    manual,
+                    l.width,
+                    l.height,
+                    native_width,
+                    native_height,
+                    factor,
+                ),
+                None,
             );
         }
         fn optional(values: &[f64]) -> Option<&[f64]> {
@@ -134,6 +209,8 @@ impl RegionLearner {
             cell: l.cell,
             informative_frames: l.informative_frames as f64,
             native_frames: l.native_frames as f64,
+            footer_outlines: Some(&self.footer_outlines),
+            footer_shown_frame: self.footer_shown_frame,
             row_change: &l.row_change,
             col_change: &l.col_change,
             col_moving: &l.col_moving,
@@ -153,11 +230,16 @@ impl RegionLearner {
             row_moving: Some(&l.row_moving),
             reference,
         };
-        let mut out = regions::finish(&input, native_width, native_height, factor);
+        let (mut out, mut ordinary) =
+            regions::finish_layouts(&input, native_width, native_height, factor);
         if let Some(collapse) = regions::band_collapse(&self.top_series, factor) {
             regions::apply_collapse(&mut out, collapse, native_width);
+            if let Some(regions) = &mut ordinary {
+                regions::apply_collapse(regions, collapse, native_width);
+            }
         }
-        out
+        let registration = ordinary.map(|regions| RegistrationLayout::new(regions, &out));
+        (out, registration)
     }
 }
 
@@ -203,6 +285,7 @@ fn manual_regions(
             band_side: None,
             epochs: Vec::new(),
             sticky: Vec::new(),
+            until: None,
         };
     let mut out: Vec<RegionOut> = manual
         .iter()
@@ -350,6 +433,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn registration_pairs_components_by_shared_pixels_even_when_their_boxes_coincide() {
+        let component = |kind, mask: &[u8]| {
+            let area = rect(0.0, 0.0, 4.0, 1.0);
+            let mut r = manual_regions(&[manual("pane", kind, area)], 4, 1, 4.0, 1.0, 1).remove(0);
+            r.mask = Some(mask.to_vec());
+            r
+        };
+        let ordinary = vec![
+            component(Kind::Fixed, &[1, 1, 1, 1]),
+            component(Kind::Moving, &[0, 0, 1, 0]),
+            component(Kind::Moving, &[1, 1, 0, 0]),
+        ];
+        let owners = [
+            component(Kind::Moving, &[1, 1, 0, 0]),
+            component(Kind::Moving, &[0, 0, 1, 0]),
+            component(Kind::Fixed, &[1, 1, 1, 1]),
+            component(Kind::Moving, &[0, 0, 0, 1]),
+        ];
+        assert_eq!(
+            RegistrationLayout::new(ordinary, &owners).codes,
+            [3, 2, 0, 0]
+        );
+    }
+
     // Failure cases first: a later region not excluded from an earlier one (overlaps owned twice); an ignored
     // region not excluded from every sibling; an unassigned region missing when pixels are uncovered, or added when
     // they are all covered; ids not following list order.
@@ -464,6 +572,44 @@ mod tests {
             b,
             "an ignored field keeps the reference"
         );
+    }
+
+    // Failure cases: the footer left without a view that shows its bar when the recording stops mid-bounce; the
+    // reference no longer the last informative view; a view that did not show the bar kept for the footer.
+    #[test]
+    fn the_footer_keeps_the_last_view_that_showed_its_bar() {
+        let moving = [FieldMotion {
+            x: 0.0,
+            y: 3.0,
+            support: 20,
+            confidence: 0.9,
+        }];
+        let (cells, confidence) = ([0u8], [255u8]);
+        let gray = vec![0u8; 24 * 24];
+        // Factor 13 (320 native columns over 24 analysis ones): the bar must be at least 78 rows tall.
+        let (width, height) = (320, 400);
+        let view = |top: usize| {
+            let mut pixels = vec![230u8; width * height * 4];
+            for y in top..top + 90 {
+                for x in 40..280 {
+                    let p = (y * width + x) * 4;
+                    pixels[p..p + 3].fill(200);
+                }
+            }
+            pixels
+        };
+        let (rest, away) = (view(300), view(100));
+        let mut learner = RegionLearner::new(24, 24);
+        for v in [&rest, &rest, &rest, &away] {
+            assert!(learner.add(
+                &field(&moving, &cells, &confidence),
+                &gray,
+                &gray,
+                Some((v, v, width, height))
+            ));
+        }
+        assert_eq!(learner.reference.as_ref().unwrap().data, away);
+        assert_eq!(learner.footer_outlines.view, rest);
     }
 
     #[test]
