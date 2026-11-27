@@ -13,7 +13,7 @@
 use super::*;
 use crate::engine::pose_graph::PoseRow;
 use crate::kernels::track::{
-    DriftEstimate, OdometryDecision, OdometryEstimate, ReacquireEstimate, Rescue,
+    DriftEstimate, OdometryDecision, OdometryEstimate, ReacquireEstimate, Rescue, RescueEvidence,
 };
 
 type OdometrySeam = Box<dyn FnMut(u32, &mut OdometryEstimate) -> bool>;
@@ -466,7 +466,7 @@ fn rejected(rescue: bool) -> (Host, Vec<FrameDone>) {
         done = true;
         est.decision = OdometryDecision::Lost;
         est.rescue = rescue.then_some(Rescue {
-            phase_support: false,
+            evidence: RescueEvidence::Rigid,
             delta: est.delta,
             confidence: est.confidence,
             ambiguous: est.ambiguous,
@@ -508,7 +508,7 @@ fn reacquired(found: ReacquireEstimate) -> (Host, Vec<FrameDone>) {
         done = true;
         est.decision = OdometryDecision::Lost;
         est.rescue = Some(Rescue {
-            phase_support: false,
+            evidence: RescueEvidence::Rigid,
             delta: est.delta,
             confidence: 0.3,
             ambiguous: false,
@@ -593,7 +593,7 @@ fn registration_support_activates_only_when_the_phase_rescue_is_used() {
             }
             est.decision = OdometryDecision::Lost;
             est.rescue = Some(Rescue {
-                phase_support: true,
+                evidence: RescueEvidence::Phase,
                 delta: est.delta,
                 confidence: 0.3,
                 ambiguous: false,
@@ -859,7 +859,7 @@ fn lost_off_a_fragment(rescue: bool, onto_own_canvas: bool) -> (Host, Vec<FrameD
         }
         est.decision = OdometryDecision::Lost;
         est.rescue = rescue.then_some(Rescue {
-            phase_support: false,
+            evidence: RescueEvidence::Rigid,
             delta: (0.0, 75.0),
             confidence: 0.4,
             ambiguous: false,
@@ -878,6 +878,48 @@ fn lost_off_a_fragment(rescue: bool, onto_own_canvas: bool) -> (Host, Vec<FrameD
         frames.push(host.frame(&mut s, i as u32, window(&page, o)));
     }
     (host, frames)
+}
+
+#[test]
+fn a_band_projection_defers_to_history_only_on_its_deformed_axis() {
+    let page = page();
+    let bands = RescueEvidence::Bands {
+        vertical_range: (19, 27),
+        reference_row: 50.0,
+    };
+    for (evidence, offset, confidence, expected) in [
+        (bands, (0.0, 28.0), 0.8, (0.0, 28.0)),
+        (bands, (24.0, 28.0), 0.8, (0.0, 48.0)),
+        (bands, (0.0, 28.0), 0.59, (0.0, 48.0)),
+        (RescueEvidence::Rigid, (0.0, 28.0), 0.8, (0.0, 48.0)),
+    ] {
+        let (mut host, mut session) = (Host::default(), session(true));
+        scroll(&mut host, &mut session, &page, 4, 7);
+        let origin = Arc::new(
+            host.keyframes
+                .values()
+                .find(|frame| frame.frame == 0)
+                .unwrap()
+                .clone(),
+        );
+        session.seams.odometry = Some(Box::new(move |_, estimate| {
+            estimate.decision = OdometryDecision::Lost;
+            estimate.rescue = Some(Rescue {
+                evidence,
+                delta: (0.0, 27.0),
+                confidence: 0.2,
+                ambiguous: false,
+                weak_step: false,
+                step_error: 29.0,
+            });
+            true
+        }));
+        session.seams.relocalize = Some(Box::new(move |_, result| {
+            *result = Some((origin.clone(), offset, confidence));
+        }));
+        let frame = host.frame(&mut session, 4, window(&page, 28));
+        assert_eq!((frame.placements[0].x, frame.placements[0].y), expected);
+    }
 }
 
 fn attachments(host: &Host) -> Vec<&crate::engine::attachments::Attachment> {
