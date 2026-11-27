@@ -1156,80 +1156,165 @@ pub fn screen_fixed_split_error(
     radius: i32,
     points: &[i64],
 ) -> (f64, f64, f64) {
-    let (w, h) = (width as i64, height as i64);
-    let inside =
-        |x: i64, y: i64| mask.is_none_or(|(labels, code)| labels[(y * w + x) as usize] == code);
-    let stride = width * 4;
-    let span = |image: &[u8], k: usize| {
+    let costs = SplitCosts::new(a, b, width, height, mask, points);
+    let all = 0..points.len();
+    let (ox, oy) = offset;
+    let mut runner_up = f64::INFINITY;
+    for y in oy - radius..=oy + radius {
+        for x in ox - radius..=ox + radius {
+            if (x - ox).abs().max((y - oy).abs()) > 2 {
+                runner_up = runner_up.min(costs.sum(all.clone(), |_| (x, y)).mean());
+            }
+        }
+    }
+    let at = costs.sum(all, |_| offset);
+    (at.mean(), runner_up, at.moved_share())
+}
+
+/// The per-point costs behind [`screen_fixed_split_error`], for a caller that gives different points different
+/// offsets: each point's plain error at zero, and its sampling-insensitive error at an offset.
+pub struct SplitCosts<'a> {
+    a: &'a [u8],
+    b: &'a [u8],
+    width: i64,
+    height: i64,
+    mask: Option<(&'a [u8], u8)>,
+    points: &'a [i64],
+    still: Vec<Option<f64>>,
+}
+
+/// A sum of [`SplitCosts`] over some points: each point counts the smaller of its two costs.
+#[derive(Clone, Copy, Default)]
+pub struct SplitSum {
+    pub error: f64,
+    /// The sampling-insensitive errors alone, as [`sampling_insensitive_error`] sums them.
+    pub insensitive: f64,
+    /// Points whose partner lies inside both frames.
+    pub n: u32,
+    /// Points the offset explains better than zero, and points zero explains better.
+    pub moved: u32,
+    pub stayed: u32,
+}
+
+impl SplitSum {
+    /// Infinite where fewer than 12 points fall inside both frames, as in the plain cost.
+    pub fn mean(&self) -> f64 {
+        if self.n >= 12 {
+            self.error / self.n as f64
+        } else {
+            f64::INFINITY
+        }
+    }
+
+    /// The mean of the sampling-insensitive errors alone; infinite below 12 points.
+    pub fn insensitive_mean(&self) -> f64 {
+        if self.n >= 12 {
+            self.insensitive / self.n as f64
+        } else {
+            f64::INFINITY
+        }
+    }
+
+    /// The part that moved, against the part that stayed, among the points one of the two explains better.
+    pub fn moved_share(&self) -> f64 {
+        if self.moved + self.stayed > 0 {
+            self.moved as f64 / (self.moved + self.stayed) as f64
+        } else {
+            0.0
+        }
+    }
+}
+
+impl<'a> SplitCosts<'a> {
+    pub fn new(
+        a: &'a [u8],
+        b: &'a [u8],
+        width: usize,
+        height: usize,
+        mask: Option<(&'a [u8], u8)>,
+        points: &'a [i64],
+    ) -> Self {
+        let mut costs = Self {
+            a,
+            b,
+            width: width as i64,
+            height: height as i64,
+            mask,
+            points,
+            still: Vec::new(),
+        };
+        costs.still = points
+            .iter()
+            .map(|&p| {
+                costs.at(p, 0, 0).map(|(i, j)| {
+                    let d = (a[j] as i32 - b[i] as i32).abs()
+                        + (a[j + 1] as i32 - b[i + 1] as i32).abs()
+                        + (a[j + 2] as i32 - b[i + 2] as i32).abs();
+                    (90.0f64).min(d as f64 / 3.0)
+                })
+            })
+            .collect();
+        costs
+    }
+
+    /// The point's byte index in `b` and its partner's in `a`, when the partner lies inside the frame and the mask.
+    fn at(&self, p: i64, dx: i64, dy: i64) -> Option<(usize, usize)> {
+        let (w, h) = (self.width, self.height);
+        let (x, y) = (p % w, p / w);
+        let (xx, yy) = (x + dx, y + dy);
+        let inside = || {
+            self.mask
+                .is_none_or(|(labels, code)| labels[(yy * w + xx) as usize] == code)
+        };
+        if xx < 1 || yy < 1 || xx >= w - 1 || yy >= h - 1 || !inside() {
+            return None;
+        }
+        Some(((p * 4) as usize, ((yy * w + xx) * 4) as usize))
+    }
+
+    /// Twice the value at `k` and twice its halfway points to the four neighbours: the range it spans.
+    fn span(&self, image: &[u8], k: usize) -> (i32, i32) {
+        let stride = self.width as usize * 4;
         let v = image[k] as i32;
         [k - 4, k + 4, k - stride, k + stride]
             .iter()
             .fold((2 * v, 2 * v), |(low, high), &n| {
                 (low.min(v + image[n] as i32), high.max(v + image[n] as i32))
             })
-    };
-    let outside = |v: i32, (low, high): (i32, i32)| (v - high).max(low - v).max(0);
-    let at = |p: i64, dx: i64, dy: i64| -> Option<(usize, usize)> {
-        let (x, y) = (p % w, p / w);
-        let (xx, yy) = (x + dx, y + dy);
-        if xx < 1 || yy < 1 || xx >= w - 1 || yy >= h - 1 || !inside(xx, yy) {
-            return None;
-        }
-        Some(((p * 4) as usize, ((yy * w + xx) * 4) as usize))
-    };
-    let still: Vec<Option<f64>> = points
-        .iter()
-        .map(|&p| {
-            at(p, 0, 0).map(|(i, j)| {
-                let d = (a[j] as i32 - b[i] as i32).abs()
-                    + (a[j + 1] as i32 - b[i + 1] as i32).abs()
-                    + (a[j + 2] as i32 - b[i + 2] as i32).abs();
-                (90.0f64).min(d as f64 / 3.0)
-            })
-        })
-        .collect();
-    let cost = |dx: i64, dy: i64| -> (f64, u32, u32) {
-        let (mut error, mut n, mut moved, mut stayed) = (0f64, 0u32, 0u32, 0u32);
-        for (&p, zero) in points.iter().zip(&still) {
-            if let Some((i, j)) = at(p, dx, dy) {
-                let d: i32 = (0..3)
-                    .map(|c| {
-                        outside(2 * b[i + c] as i32, span(a, j + c))
-                            .min(outside(2 * a[j + c] as i32, span(b, i + c)))
-                    })
-                    .sum();
-                let e = (90.0f64).min(d as f64 / 6.0);
-                if let Some(z) = *zero {
-                    moved += (e < z) as u32;
-                    stayed += (z < e) as u32;
-                }
-                error += zero.map_or(e, |z| e.min(z));
-                n += 1;
-            }
-        }
-        let mean = if n >= 12 {
-            error / n as f64
-        } else {
-            f64::INFINITY
-        };
-        (mean, moved, stayed)
-    };
-    let (ox, oy) = offset;
-    let mut runner_up = f64::INFINITY;
-    for y in oy - radius..=oy + radius {
-        for x in ox - radius..=ox + radius {
-            if (x - ox).abs().max((y - oy).abs()) > 2 {
-                runner_up = runner_up.min(cost(x as i64, y as i64).0);
-            }
-        }
     }
-    let (error, moved, stayed) = cost(ox as i64, oy as i64);
-    let share = if moved + stayed > 0 {
-        moved as f64 / (moved + stayed) as f64
-    } else {
-        0.0
-    };
-    (error, runner_up, share)
+
+    /// The sum over `points` (indices into the points given to [`SplitCosts::new`]), each at its own offset.
+    pub fn sum(
+        &self,
+        points: impl IntoIterator<Item = usize>,
+        offset: impl Fn(usize) -> (i32, i32),
+    ) -> SplitSum {
+        let outside = |v: i32, (low, high): (i32, i32)| (v - high).max(low - v).max(0);
+        let (a, b) = (self.a, self.b);
+        let mut sum = SplitSum::default();
+        for k in points {
+            let (dx, dy) = offset(k);
+            let Some((i, j)) = self.at(self.points[k], dx as i64, dy as i64) else {
+                continue;
+            };
+            let d: i32 = (0..3)
+                .map(|c| {
+                    outside(2 * b[i + c] as i32, self.span(a, j + c))
+                        .min(outside(2 * a[j + c] as i32, self.span(b, i + c)))
+                })
+                .sum();
+            let e = (90.0f64).min(d as f64 / 6.0);
+            let zero = self.still[k];
+            if let Some(z) = zero {
+                sum.moved += (e < z) as u32;
+                sum.stayed += (z < e) as u32;
+            }
+            sum.error += zero.map_or(e, |z| e.min(z));
+            sum.insensitive += e;
+            sum.n += 1;
+        }
+        sum
+    }
 }
 
 /// Native-pixel refinement on textured luma edges of `b` inside `region`, matching against `a` at

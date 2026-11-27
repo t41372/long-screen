@@ -343,6 +343,8 @@ struct RegionState {
     pose: (f64, f64),
     /// Last accepted native displacement; a weak prior that breaks ties between period-aliased hypotheses.
     velocity: (f64, f64),
+    /// A material row measured by band odometry in this canvas's coordinates.
+    band_world_y: Option<f64>,
     /// The last pose-graph node of this region's chain: its id and frame.
     last_node: Option<(String, u32)>,
     anchor: Option<Arc<Keyframe>>,
@@ -503,6 +505,7 @@ impl SolveSession {
                 fragment: 0,
                 pose: (0.0, 0.0),
                 velocity: (0.0, 0.0),
+                band_world_y: None,
                 last_node: None,
                 anchor: None,
                 previous_features: None,

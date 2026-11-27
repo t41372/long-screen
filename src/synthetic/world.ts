@@ -227,6 +227,8 @@ export interface Layer {
   path: Point[];
   /** Per-frame magnification (1 = native pixels). Values ≠ 1 resample the world, so pixel identity is not expected there. */
   zoom?: number[];
+  /** Vertical sampling offset of a displayed row during a non-rigid scroll, relative to the true path. */
+  rowOffset?: (row: number, frame: number) => number;
   /** World-space rectangles redrawn every frame (animation, playing video, live counters). */
   dynamics?: {
     rect: Rect;
@@ -424,7 +426,16 @@ export function renderFrame(s: Scenario, index: number): RenderedFrame {
       }
       dynamicRects[layer.id].push(d.rect);
     }
-    if (zoom === 1) {
+    if (layer.rowOffset) {
+      for (let y = 0; y < v.height; y++) {
+        blit(image, v.x, v.y + y, data, layer.world.width, {
+          x: p.x,
+          y: p.y + y + layer.rowOffset(y, index),
+          width: v.width,
+          height: 1,
+        });
+      }
+    } else if (zoom === 1) {
       if (layer.pageEdges) {
         // Only the page's own columns: past its left or right edge the viewport shows the background. (blit reads a
         // row past the world's width into the next row, which the older scenarios' 1-px jitter relies on.)

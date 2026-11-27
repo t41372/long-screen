@@ -20,7 +20,7 @@ use crate::kernels::geometry::{js_round, Rect};
 use crate::kernels::motion::{extract_patches, probe_scale, Gray, MatchPoints, Patch};
 use crate::kernels::region::filter_features;
 use crate::kernels::track::{
-    self, FragmentCauseGate, LoopVerdict, OdometryDecision, Rescue, ScreenFixed,
+    self, FragmentCauseGate, LoopVerdict, OdometryDecision, Rescue, RescueEvidence, ScreenFixed,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -605,6 +605,7 @@ impl SolveSession {
             previous_gray: gray(previous_gray),
             g: gray(&ctx.gray),
             velocity: state.velocity,
+            band_reference: state.band_world_y.map(|y| y - state.pose.1),
             previous_features: state.previous_features.as_deref().unwrap_or(&[]),
             own_features: &s.own,
             confidence: s.confidence,
@@ -648,7 +649,7 @@ impl SolveSession {
             if full.decision == OdometryDecision::Tracked && full.delta != (0.0, 0.0) {
                 s.full_overlap_rescue = true;
                 est.rescue = Some(Rescue {
-                    phase_support: false,
+                    evidence: RescueEvidence::Rigid,
                     delta: full.delta,
                     confidence: full.confidence,
                     ambiguous: full.ambiguous,
@@ -728,7 +729,7 @@ impl SolveSession {
             );
             if s.rescue
                 .as_ref()
-                .is_some_and(|r| track::reacquisition_contradicts_rescue(implied, r.delta))
+                .is_some_and(|r| r.contradicts_anchor(implied))
             {
                 return;
             }
@@ -925,6 +926,9 @@ impl SolveSession {
                 }
             }
             let state = &mut self.states[i];
+            if state.canvas_id != canvas {
+                state.band_world_y = None;
+            }
             state.canvas_id = canvas;
             state.pose = pose;
             state.last_node = None;
@@ -956,7 +960,11 @@ impl SolveSession {
             s.ambiguous = rescue.ambiguous;
             s.weak_step = rescue.weak_step;
             s.step_error = rescue.step_error;
-            if rescue.phase_support && !self.states[i].phase_support {
+            if let RescueEvidence::Bands { reference_row, .. } = rescue.evidence {
+                let state = &mut self.states[i];
+                state.band_world_y = Some(state.pose.1 + reference_row);
+            }
+            if rescue.evidence == RescueEvidence::Phase && !self.states[i].phase_support {
                 self.states[i].registration_support = track::registration_support(
                     self.regions[i].shape.rect,
                     &s.own,
@@ -996,6 +1004,7 @@ impl SolveSession {
             };
             let state = &mut self.states[i];
             state.fragment += 1;
+            state.band_world_y = None;
             state.pose = (0.0, 0.0);
             state.last_node = None;
             state.anchor = None;
@@ -1036,10 +1045,14 @@ impl SolveSession {
         }
         let shift = attachment_shift(&self.attachments, &m.keyframe.canvas_id);
         let target = track::target_pose((m.keyframe.x, m.keyframe.y), m.offset, shift);
-        track::reacquisition_contradicts_rescue(
-            (target.0 - state.pose.0, target.1 - state.pose.1),
-            rescue.delta,
-        )
+        let mut implied = (target.0 - state.pose.0, target.1 - state.pose.1);
+        if matches!(rescue.evidence, RescueEvidence::Bands { .. }) {
+            // A projected vertical step can accumulate deformation error even when
+            // its strips agree. It cannot refute a separately verified revisit on
+            // that axis. The horizontal shift is shared by all strips.
+            implied.1 = rescue.delta.1;
+        }
+        track::reacquisition_contradicts_rescue(implied, rescue.delta)
     }
 
     /// A pose that ended up non-finite or out of range isolates the observation into a fresh fragment.
@@ -1051,6 +1064,7 @@ impl SolveSession {
         self.diagnostic(Diagnostic::new("NONFINITE_POSE", Severity::Error).at(ctx.index, ctx.time));
         let state = &mut self.states[i];
         state.fragment += 1;
+        state.band_world_y = None;
         state.pose = (0.0, 0.0);
         state.last_node = None;
         state.anchor = None;
@@ -1289,6 +1303,7 @@ impl SolveSession {
         keys.attach_match = Some(global);
         let state = &mut self.states[i];
         state.canvas_id = target;
+        state.band_world_y = None;
         state.pose = pose;
         state.last_node = None;
         state.velocity = (0.0, 0.0);

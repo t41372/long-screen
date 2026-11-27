@@ -1,5 +1,6 @@
 import type { Point, Rect, RGBA } from '../types.ts';
 import { rng } from '../core/math.ts';
+import { springyThread } from './springy-thread.ts';
 import {
   constantFrames,
   type Expectations,
@@ -330,6 +331,7 @@ export const SCENARIO_NAMES = [
   'overscroll-sideways',
   'scroll-back-cards',
   'map-sheet-corners',
+  'springy-thread',
   'large-title-buttons',
 ] as const;
 export type ScenarioName = typeof SCENARIO_NAMES[number];
@@ -779,6 +781,8 @@ export function buildScenario(name: ScenarioName | string): Scenario {
         }),
       };
     }
+    case 'springy-thread':
+      return springyThread();
     case 'repeated-list-reversal': {
       const world = makeWorld(900, 2800, 131, 'list');
       const path = linearPath([{ x: 0, y: 0 }, { x: 0, y: 1500 }, { x: 0, y: 1200 }, { x: 0, y: 2300 }], [100, 20, 44]);
