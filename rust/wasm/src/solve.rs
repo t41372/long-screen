@@ -301,8 +301,9 @@ unsafe fn labels<'a>(ptr: u32, len: usize) -> Option<&'a [u8]> {
     slice(ptr, len)
 }
 
-/// Creates a session. `input`: u32 width, height, factor, i32 radius, f64 noise, u32 region count, then the
-/// regions; `shapes` holds one `VOTING_REGION_BYTES` descriptor per region. Returns a handle or a negative status.
+/// Creates a session. `input`: u32 width, height, factor, i32 radius, f64 noise, u32 region count and ownership
+/// shape count, then the regions. `shapes` holds their registration descriptors followed, only for a distinct
+/// ownership layout, by the owned descriptors of the non-nested moving regions in order.
 #[no_mangle]
 pub extern "C" fn ls_solve_new(input: u32, len: u32, shapes: u32) -> i32 {
     // SAFETY: adapter-owned input, bounds-checked by `slice`.
@@ -312,9 +313,10 @@ pub extern "C" fn ls_solve_new(input: u32, len: u32, shapes: u32) -> i32 {
     let mut c = Cursor::new(bytes);
     let config = (|| {
         let (width, height, factor) = (c.u32()? as usize, c.u32()? as usize, c.u32()?);
-        let (radius, noise, count) = (c.i32()?, c.f64()?, c.u32()?);
+        let (radius, noise, count, voters) = (c.i32()?, c.f64()?, c.u32()?, c.u32()?);
         // SAFETY: adapter-owned descriptors, bounds checked.
-        let shapes = unsafe { read_voting_regions(shapes, count) }?;
+        let mut shapes = unsafe { read_voting_regions(shapes, count.checked_add(voters)?) }?;
+        let voting = shapes.split_off(count as usize);
         let mut regions = Vec::with_capacity(count as usize);
         for shape in shapes {
             let (id, name, kind) = (c.str()?, c.str()?, c.str()?);
@@ -383,19 +385,31 @@ pub extern "C" fn ls_solve_new(input: u32, len: u32, shapes: u32) -> i32 {
                 nest,
             });
         }
-        (width > 0 && height > 0).then_some(SolveConfig {
-            width,
-            height,
-            factor,
-            radius,
-            noise,
-            voting_budget: VOTING_RING_BYTES,
-            regions,
-        })
+        if !voting.is_empty()
+            && voting.len()
+                != regions
+                    .iter()
+                    .filter(|r| r.moving && r.nest.is_none())
+                    .count()
+        {
+            return None;
+        }
+        (width > 0 && height > 0).then_some((
+            SolveConfig {
+                width,
+                height,
+                factor,
+                radius,
+                noise,
+                voting_budget: VOTING_RING_BYTES,
+                regions,
+            },
+            voting.into_iter(),
+        ))
     })();
     match config {
-        Some(config) => handles().insert(Session {
-            solve: SolveSession::new(config),
+        Some((config, mut voting)) => handles().insert(Session {
+            solve: SolveSession::with_ownership(config, |_| voting.next()),
             out: Vec::new(),
         }),
         None => STATUS_BAD_ARGUMENT,

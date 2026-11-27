@@ -27,6 +27,7 @@ fn region(id: &str, kind: RegionKind, r: Rect, code: u8) -> RenderRegion {
         code,
         owned_pixels: r.width * r.height,
         owned_epochs: Vec::new(),
+        until: None,
     }
 }
 

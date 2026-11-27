@@ -89,6 +89,11 @@ pub struct Ctx<'a> {
     pub solve_progress: f64,
     /// Pixel ownership per epoch (`engine::layers::Atlas`); one plane for a run whose regions have no epochs.
     pub atlas: Option<crate::engine::layers::Atlas>,
+    /// Present only through solve when floating-footer ownership differs from registration.
+    pub registration: Option<(
+        crate::engine::layers::RegistrationLayout,
+        crate::engine::layers::Atlas,
+    )>,
     pub duplicates: u32,
     pub skipped_paints: u64,
     pub voted_layers: u32,
@@ -158,6 +163,7 @@ impl<'a> Ctx<'a> {
             nested: Vec::new(),
             solve_progress: 0.0,
             atlas: None,
+            registration: None,
             duplicates: 0,
             skipped_paints: 0,
             voted_layers: 0,

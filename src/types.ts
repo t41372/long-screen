@@ -76,6 +76,9 @@ export interface Region {
   /** Candidate sticky blocks of a moving region, native pixels: blocks that stand still for part of the recording (a
    *  table of contents shown some of the time), excluded in the observations whose page motion does not explain them. */
   sticky?: Rect[];
+  /** A fixed region whose canvas takes no observation after this frame: a floating bar that was read from an earlier
+   *  view because the recording ends with it displaced or gone. Its ownership does not change. */
+  until?: number;
   /** A nested scroll container: the id of the region it scrolls inside. It shares that region's rect and atlas code
    *  and owns, frame by frame, only its footprint there. */
   parent?: string;

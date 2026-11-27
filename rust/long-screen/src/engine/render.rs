@@ -81,6 +81,8 @@ pub struct RenderRegion {
     /// How many pixels each later atlas gives it, from that atlas's first frame on, ascending
     /// (`kernels::regions::RegionEpoch`); empty when one atlas serves the whole run.
     pub owned_epochs: Vec<(u32, f64)>,
+    /// A fixed region's canvas takes no observation after this frame (`kernels::regions::RegionOut::until`).
+    pub until: Option<u32>,
 }
 
 impl RenderRegion {
@@ -980,8 +982,14 @@ impl RenderSession {
                         return Ok(RenderStep::NeedMeta(canvas));
                     }
                     let region = &self.regions[self.region(&raw.layer)?];
+                    // Past a fixed region's `until`, the frame shows something other than the bar the region was
+                    // learned for (it sprang away, or was dismissed): the canvas keeps what it has, as it does
+                    // for a frame that repeats the one before.
                     let unchanged = job.input.plan.duplicate
-                        && self.previous.get(&raw.layer).is_some_and(|last| *last == p);
+                        && self.previous.get(&raw.layer).is_some_and(|last| *last == p)
+                        || region.kind == RegionKind::Fixed
+                            && region.until.is_some_and(|until| index > until)
+                            && self.fixed.contains_key(&region.id);
                     job.stage = if region.kind == RegionKind::Fixed && !unchanged {
                         Stage::Fixed(p)
                     } else {

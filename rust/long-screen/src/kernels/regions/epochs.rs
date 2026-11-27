@@ -497,6 +497,7 @@ mod tests {
             band_side: None,
             epochs: Vec::new(),
             sticky: Vec::new(),
+            until: None,
         }
     }
 

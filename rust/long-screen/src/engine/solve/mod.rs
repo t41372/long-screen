@@ -452,6 +452,15 @@ fn stored(mut f: Feature) -> Feature {
 
 impl SolveSession {
     pub fn new(config: SolveConfig) -> SolveSession {
+        Self::with_ownership(config, |_| None)
+    }
+
+    /// Consistency votes describe pixels for rendering. A tracker with wider registration support still votes
+    /// only on its owned shape. Plain layouts use the same shape for both, as do existing callers of `new`.
+    pub fn with_ownership(
+        config: SolveConfig,
+        mut owned: impl FnMut(&SolveRegion) -> Option<Shape>,
+    ) -> SolveSession {
         let SolveConfig {
             width,
             height,
@@ -469,7 +478,7 @@ impl SolveSession {
             // A nested container votes nowhere: its membership changes every frame.
             if r.moving && r.nest.is_none() {
                 voting_slot.push(Some(voting_regions.len()));
-                voting_regions.push(clone_shape(&r.shape));
+                voting_regions.push(owned(r).unwrap_or_else(|| clone_shape(&r.shape)));
             } else {
                 voting_slot.push(None);
             }

@@ -78,7 +78,15 @@ export class RenderPass {
       noise: ctx.noise,
       regions: ctx.regions.map((r) => {
         const code = atlas.code(r);
-        return { id: r.id, kind: r.kind, rect: r.rect, code, ownedPixels: atlas.count(code), ownedEpochs: atlas.owned(code) };
+        return {
+          id: r.id,
+          kind: r.kind,
+          rect: r.rect,
+          code,
+          ownedPixels: atlas.count(code),
+          ownedEpochs: atlas.owned(code),
+          until: r.until,
+        };
       }),
       attachments,
     });

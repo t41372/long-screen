@@ -244,6 +244,8 @@ export class Engine {
     // The atlas's label plane is read (never re-uploaded) by solve()/render()/Compositor, so it is released
     // here exactly once, not per-pass — freeing it earlier would be a use-after-free the moment any later
     // pass touched `atlas.resident`.
+    ctx.registration?.atlas.dispose();
+    ctx.registration = undefined;
     ctx.atlas?.dispose();
     ctx.atlas = undefined;
     ctx.tiles.free();

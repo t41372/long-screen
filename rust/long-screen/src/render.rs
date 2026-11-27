@@ -749,6 +749,7 @@ pub fn render(ctx: &mut Ctx, source: &mut dyn FrameSource) -> Result<(), String>
             code: (i + 1) as u8,
             owned_pixels: atlas.owned(i + 1).0,
             owned_epochs: atlas.owned(i + 1).1,
+            until: r.until,
         })
         // A nested container owns its parent's pixels, frame by frame through its placements' occlusions.
         .chain(ctx.nested.iter().map(|n| RenderRegion {
@@ -758,6 +759,7 @@ pub fn render(ctx: &mut Ctx, source: &mut dyn FrameSource) -> Result<(), String>
             code: (n.parent + 1) as u8,
             owned_pixels: atlas.owned(n.parent + 1).0,
             owned_epochs: atlas.owned(n.parent + 1).1,
+            until: None,
         }))
         .collect();
     let mut session = RenderSession::new(RenderConfig {

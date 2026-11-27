@@ -229,6 +229,7 @@ pub extern "C" fn ls_render_new(input: u32, len: u32) -> i32 {
                     owned_epochs: (0..c.u32()?)
                         .map(|_| Some((c.u32()?, c.f64()?)))
                         .collect::<Option<_>>()?,
+                    until: c.u32()?.checked_sub(1),
                 })
             })
             .collect::<Option<_>>()?;

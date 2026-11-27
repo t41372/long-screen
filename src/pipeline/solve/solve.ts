@@ -99,13 +99,20 @@ class SolveRun {
     ctx.project.status = 'solving';
     await ctx.persist();
     const atlas = ctx.atlas!;
+    const regions = this.nested ?? ctx.regions.filter((r) => r.kind !== 'ignore').map((region) => ({ region, code: atlas.code(region) }));
+    const registration = ctx.registration;
     this.session = core().solveSession({
       width: ctx.source.info.width,
       height: ctx.source.info.height,
       factor: ctx.factor,
       radius: ctx.refineRadius,
       noise: ctx.noise,
-      regions: this.nested ?? ctx.regions.filter((r) => r.kind !== 'ignore').map((region) => ({ region, code: atlas.code(region) })),
+      regions: registration
+        ? regions.map((input) => {
+          const code = registration.codes[input.code - 1];
+          return { ...input, code, support: registration.regions[code - 1] };
+        })
+        : regions,
     });
   }
   /** Stores what the session did, in order. */
@@ -194,7 +201,7 @@ class SolveRun {
     releaseUnlessHeld(image);
     const gray = begin.gray ? await ctx.gray(current) : undefined;
     const stored = scan.duplicate ? undefined : await ctx.store.get<CompactFeatures>(`scan-features/${pad(frame.index)}`);
-    const labels = ctx.atlas!.residentAt(frame.index);
+    const labels = (ctx.registration?.atlas ?? ctx.atlas!).residentAt(frame.index);
     let poll = await this.step(() => session.run(gray, stored, labels));
     while ('keyframes' in poll) {
       const rows: (Keyframe | undefined)[] = [];
@@ -501,5 +508,7 @@ export async function solve(ctx: RunContext): Promise<void> {
     await run.cleanup();
   } finally {
     run.free();
+    ctx.registration?.atlas.dispose();
+    ctx.registration = undefined;
   }
 }

@@ -97,6 +97,8 @@ unsafe fn run_finish(ptr: u32) -> Option<Vec<regions::RegionOut>> {
     let pixel_fixed = slice(r.u32(112), width * height * 8)?;
     let pixel_moving = slice(r.u32(116), width * height * 8)?;
     let input = FinishInput {
+        footer_outlines: None,
+        footer_shown_frame: None,
         width,
         height,
         cell,
@@ -466,8 +468,8 @@ pub(crate) unsafe fn read_manual(ptr: u32, count: u32) -> Option<Vec<ManualRegio
 
 /// Writes a finished region set for the adapter: u32 count, then per region u32 manual, u32 unassigned, u32
 /// exclusion count and the exclusion rects, u32 epoch count and per epoch u32 first frame, u32 n + rects, u32
-/// sticky-block count and the blocks; then u32 a regions handle (`ls_regions_read_*`, `ls_regions_free`) holding the
-/// regions themselves.
+/// sticky-block count and the blocks, u32 `until` + 1 (0 when the region has none); then u32 a regions handle
+/// (`ls_regions_read_*`, `ls_regions_free`) holding the regions themselves.
 pub(crate) fn write_finished(w: &mut Out, regions: Vec<regions::RegionOut>) {
     w.u32(regions.len() as u32);
     for r in &regions {
@@ -495,6 +497,7 @@ pub(crate) fn write_finished(w: &mut Out, regions: Vec<regions::RegionOut>) {
                 w.f64(v);
             }
         }
+        w.u32(r.until.map_or(0, |frame| frame + 1));
     }
     w.u32(handles().insert(regions) as u32);
 }
