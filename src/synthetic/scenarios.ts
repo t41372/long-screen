@@ -450,11 +450,18 @@ export const SCENARIO_NAMES = [
 ] as const;
 export type ScenarioName = typeof SCENARIO_NAMES[number];
 /** Nested scrolling, which the engine does not reconstruct yet (docs/ARCHITECTURE.md §九): a scroll box that moves
- *  with its page, a narrow pane scrolling beside a wide still one inside a panning layout (own_a), and a pane that
- *  scrolls in only a few frames (the stationary-region rule's known limitation, §十). Not in the catalogue: their
+ *  with its page, a narrow pane scrolling beside a wide still one inside a panning layout (own_a), a pane that
+ *  scrolls in only a few frames (the stationary-region rule's known limitation, §十), and a carousel that skips ahead,
+ *  which is found as a container and given up (new_ip_8). Not in the catalogue: their
  *  layers share one engine region, which the per-layer pixel checks cannot express. `tests/unit/nested-scroll.test.ts`
  *  measures them and guards what they show today. */
-export const NESTED_SCENARIO_NAMES = ['nested-scroll-box', 'pane-majority', 'pane-majority-revisit', 'pane-rare-scroll'] as const;
+export const NESTED_SCENARIO_NAMES = [
+  'nested-scroll-box',
+  'pane-majority',
+  'pane-majority-revisit',
+  'pane-rare-scroll',
+  'carousel-jumps',
+] as const;
 /** Deterministic recordings with exact ground truth. Each one isolates a behaviour named in the requirements. */
 export function buildScenario(name: ScenarioName | string): Scenario {
   const W = 640, H = 448, HEADER = 48, bodyViewport = { x: 0, y: HEADER, width: W, height: H - HEADER };
@@ -644,7 +651,8 @@ export function buildScenario(name: ScenarioName | string): Scenario {
         }),
       };
     }
-    case 'nested-scroll-box': {
+    case 'nested-scroll-box':
+    case 'carousel-jumps': {
       // A scroll box inside an article (13% of the body viewport): it moves with the page, and while the page stands
       // still for 30 frames only the box scrolls. The box's screen rectangle is the page's rectangle for it moved by
       // the page path and clipped to the body viewport, so its pose is the page's translation plus its own scroll.
@@ -655,7 +663,11 @@ export function buildScenario(name: ScenarioName | string): Scenario {
       const pagePath: Point[] = [], viewports: Rect[] = [], boxPath: Point[] = [];
       const bottom = bodyViewport.y + bodyViewport.height;
       for (let i = 0; i < 90; i++) {
-        const p = { x: 0, y: i < 35 ? i * 20 : i < 65 ? 700 : 700 + (i - 65) * 16 }, scroll = i < 35 ? 0 : i < 65 ? (i - 35) * 20 : 600;
+        // carousel-jumps: the box scrolls by itself for 15 frames, skips 400 rows ahead (more than three times what it
+        // shows) and scrolls on, so its own run is two pieces.
+        const jumps = name === 'carousel-jumps';
+        const p = { x: 0, y: i < 35 ? i * 20 : i < 65 ? 700 : 700 + (i - 65) * 16 },
+          scroll = i < 35 ? 0 : jumps ? (i < 50 ? (i - 35) * 20 : i < 65 ? 700 + (i - 50) * 20 : 980) : i < 65 ? (i - 35) * 20 : 600;
         const top = bodyViewport.y + box.y - p.y,
           y0 = Math.max(bodyViewport.y, Math.min(bottom, top)),
           y1 = Math.max(y0, Math.min(bottom, top + box.height));
@@ -665,7 +677,9 @@ export function buildScenario(name: ScenarioName | string): Scenario {
       }
       return {
         name,
-        description: '长文里的内嵌滚动框跟着页面走；页面停住时只有它自己滚。',
+        description: name === 'carousel-jumps'
+          ? '长文里的轮播跟着页面走；页面停住时它自己滚一段，一下跳出很远，再接着滚。'
+          : '长文里的内嵌滚动框跟着页面走；页面停住时只有它自己滚。',
         width: W,
         height: H,
         background: [251, 250, 246],

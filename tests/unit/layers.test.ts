@@ -567,3 +567,28 @@ Deno.test('geometry: a per-pane zoom fragments only the zooming pane, not its co
     run.dispose();
   }
 });
+
+// The ways the two core-resident wrappers can be misused or handed bad regions.
+Deno.test('layers: a disposed learner refuses to be read, and an atlas rejects regions it cannot label', () => {
+  const learner = new LayerLearner(48, 48);
+  learner.dispose();
+  assertThrows(() => learner.acc, Error, 'LayerLearner was disposed.');
+
+  const page: Region = { id: 'p', name: '内容画布 1', kind: 'moving', rect: { x: 0, y: 0, width: 32, height: 32 } };
+  // A mask that is not the size it declares: the core rejects it while the first plane is built, and the atlas
+  // releases what it had before rethrowing.
+  assertThrows(
+    () => new RegionAtlas([{ ...page, mask: new Uint8Array(3), maskWidth: 8, maskHeight: 8 }], 32, 32),
+    Error,
+    'mask does not match its declared 8×8',
+  );
+  const atlas = new RegionAtlas([page], 32, 32);
+  try {
+    assertEquals(atlas.code(page), 1);
+    // A nested container owns its parent's pixels, so its parent has to be one of the atlas's regions.
+    assertThrows(() => atlas.code({ ...page, id: 'box', parent: 'elsewhere' }), Error, 'names a parent elsewhere');
+    assertThrows(() => atlas.code({ ...page, id: 'stranger' }), Error, 'is not part of this atlas');
+  } finally {
+    atlas.dispose();
+  }
+});

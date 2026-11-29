@@ -182,6 +182,25 @@ Deno.test('pane-rare-scroll: a pane that scrolls in six frames is frozen as scre
   assertEquals(m.codes.NESTED_LAYER_FOUND, undefined);
 });
 
+// The carousel scrolls by itself while the page stands still, so the first pass takes it for a nested container. Its
+// own run then breaks in two where it skips ahead (new_ip_8's auto-advancing carousel jumps further than it shows), and
+// the container is given up (the engine's `NestedRejected`): no region of its own is left, and the page keeps the box
+// as content shown in one of its states, exact everywhere else. The run's result looks the same whether the container
+// was found and given up or never found (a first variant, jumping every sixth frame, was never found): that this
+// scenario goes through the rejection is pinned by core/wasm/solve.ts's coverage floor, which no other test reaches.
+Deno.test('carousel-jumps: a carousel that skips ahead is given up as a nested layer and the page stays exact', async () => {
+  const m = await measure('carousel-jumps');
+  const page = m.layers.body, box = m.layers.box;
+  assertEquals(m.codes.NESTED_LAYER_FOUND, undefined, 'the container is not kept');
+  assertEquals(box.region, null, 'the carousel has no region of its own');
+  assertEquals([m.regions.length, m.canvases], [2, 3], 'the page, the header and the framed print only');
+  assertEquals(page.maxError, 0, 'page placed exactly');
+  assertEquals(page.fragments, 0, 'page in one piece');
+  assertEquals([page.missing, page.invented, page.mismatched, page.momentMismatched], [0, 0, 0, 0]);
+  // The box's 320 × 110 footprint, in one state of its scroll.
+  assertEquals(page.moment, 35200);
+});
+
 Deno.test('nested scrolling: write report', async () => {
   assertEquals(reports.length, NESTED_SCENARIO_NAMES.length);
   await Deno.mkdir('test-results', { recursive: true });
