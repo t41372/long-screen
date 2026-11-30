@@ -4,7 +4,7 @@
 //! whether the resident native luma plane needs filling at all before calling the refinement half.
 
 use crate::kernels::features::{match_features, Feature};
-use crate::kernels::geometry::{js_hypot, Rect};
+use crate::kernels::geometry::{js_hypot, js_round, Rect};
 use crate::kernels::motion::{
     refine_patches, refine_spatial_patches, translation_hypotheses, Gray, MatchPoints, Motion,
     Patch, Point,
@@ -134,6 +134,40 @@ pub struct DriftEstimate {
     pub confidence_floor: f64,
 }
 
+/// The patches `refine_patches` compares, around `guess` within `radius`, only where their window stays clear of
+/// `excluded` (the region's exclusions in effect: rows it does not own, a bar over the page) at every offset it tries.
+/// The refinement averages, per offset, the patches whose window lies inside `rect` there, so a patch under a band
+/// that `rect` still covers is counted at some offsets and not at others, and lowers the error of the offsets that
+/// drop it: scenario toolbar-returns, rect from row 18 with rows 18-48 excluded, drift control put the page 1 px off
+/// from frame 52 onward although odometry was exact.
+pub fn patches_clear_of<'a>(
+    patches: &[Patch<'a>],
+    rect: Rect,
+    guess: Point,
+    radius: i32,
+    excluded: &[Rect],
+) -> Vec<Patch<'a>> {
+    let (rx, ry) = (js_round(rect.x), js_round(rect.y));
+    let (gx, gy) = (js_round(guess.x), js_round(guess.y));
+    patches
+        .iter()
+        .filter(|p| {
+            let x0 = (rx + p.x - gx - radius) as f64;
+            let y0 = (ry + p.y - gy - radius) as f64;
+            let side = (p.size as i32 + 2 * radius) as f64;
+            !excluded.iter().any(|e| {
+                x0 < e.x + e.width && x0 + side > e.x && y0 < e.y + e.height && y0 + side > e.y
+            })
+        })
+        .map(|p| Patch {
+            x: p.x,
+            y: p.y,
+            size: p.size,
+            data: p.data,
+        })
+        .collect()
+}
+
 /// `track.ts::driftCorrection`. Unlike `reacquire`, there is no gate: the original always evaluates `native()`
 /// here, so the ABI layer always fills the native luma plane (if not already filled this frame) before calling
 /// this — there is no "skip the fill" branch to preserve.
@@ -165,6 +199,86 @@ pub fn drift_correction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Failure cases for drift control beside a band the region does not own (R12, scenario toolbar-returns): the
+    // page's rect starts inside a bar (rows 18-48 excluded), and anchor patches that scrolled up under the bar were
+    // compared at the true offset and dropped at the next one, where their window left the rect; the lower average
+    // put the page 1 px off from frame 52 onward although odometry was exact. A patch whose window can touch an
+    // excluded rect anywhere in the search is not compared; one clear of it by more than the radius is.
+    fn patch_at(x: i32, y: i32) -> Patch<'static> {
+        static DATA: [u8; 32 * 32] = [0; 32 * 32];
+        Patch {
+            x,
+            y,
+            size: 32,
+            data: &DATA,
+        }
+    }
+
+    #[test]
+    fn a_patch_scrolled_under_an_excluded_band_is_not_compared() {
+        let rect = Rect {
+            x: 0.0,
+            y: 18.0,
+            width: 640.0,
+            height: 430.0,
+        };
+        let band = [Rect {
+            x: 0.0,
+            y: 18.0,
+            width: 640.0,
+            height: 30.0,
+        }];
+        // Anchor-local rows 40 and 60 seen 30 rows further up (guess y 30): frame rows 28-59, under the band, and
+        // 48-79, which the search reaches (45-76 at 3 rows off).
+        let patches = [patch_at(100, 40), patch_at(300, 60), patch_at(500, 200)];
+        let guess = Point { x: 0.0, y: 30.0 };
+        let kept = patches_clear_of(&patches, rect, guess, 3, &band);
+        assert_eq!(
+            kept.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>(),
+            vec![(500, 200)]
+        );
+    }
+
+    #[test]
+    fn a_patch_clear_of_the_band_by_more_than_the_radius_is_compared() {
+        let rect = Rect {
+            x: 0.0,
+            y: 18.0,
+            width: 640.0,
+            height: 430.0,
+        };
+        let band = [Rect {
+            x: 0.0,
+            y: 18.0,
+            width: 640.0,
+            height: 30.0,
+        }];
+        // Frame row 52 at the guess, 4 rows below the band's last row (47): out of reach of radius 4, within reach of
+        // radius 5.
+        let patches = [patch_at(100, 64)];
+        let guess = Point { x: 0.0, y: 30.0 };
+        assert_eq!(patches_clear_of(&patches, rect, guess, 4, &band).len(), 1);
+        assert!(patches_clear_of(&patches, rect, guess, 5, &band).is_empty());
+        assert_eq!(patches_clear_of(&patches, rect, guess, 5, &[]).len(), 1);
+    }
+
+    #[test]
+    fn with_every_patch_filtered_drift_control_leaves_the_pose_alone() {
+        let data = vec![0u8; 64 * 64];
+        let native = Gray {
+            width: 64,
+            height: 64,
+            data: &data,
+        };
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 64.0,
+            height: 64.0,
+        };
+        assert!(drift_correction(&[], native, rect, (0.0, 0.0), (0.0, 5.0), 3).is_none());
+    }
 
     // Dense fixed controls must not outvote sparse page texture merely by supplying more patches.
     // The same observations with no page movement must still re-acquire the stationary anchor.

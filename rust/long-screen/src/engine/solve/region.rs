@@ -754,6 +754,7 @@ impl SolveSession {
             state.velocity = (0.0, 0.0);
         } else if ctx.index > 0 && self.previous_slot.is_some() {
             let anchor = self.states[i].anchor.clone();
+            let excluded = self.regions[i].shape.exclusions.clone();
             let anchor_patches = anchor
                 .as_ref()
                 .map(|a| patches(a, support, self.patch_exclusion(i)));
@@ -769,9 +770,16 @@ impl SolveSession {
                         height: h,
                         data: self.native(),
                     };
+                    // Only patches that stay clear of the rows the region does not own now (`track::patches_clear_of`).
+                    let expected = crate::kernels::motion::Point {
+                        x: pose.0 - anchor.x,
+                        y: pose.1 - anchor.y,
+                    };
+                    let compared =
+                        track::patches_clear_of(&anchor_patches, rect, expected, radius, &excluded);
                     #[allow(unused_mut)]
                     let mut drift = track::drift_correction(
-                        &anchor_patches,
+                        &compared,
                         native,
                         rect,
                         (anchor.x, anchor.y),

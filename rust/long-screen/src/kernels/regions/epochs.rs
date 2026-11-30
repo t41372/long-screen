@@ -123,9 +123,13 @@ impl Counts {
 }
 
 /// Finds a top band that collapses once, from the first row where the moving page started in each frame (`series`:
-/// consecutive informative frames and that row, in analysis rows; `Learner::last_top_moving`). While the band is
-/// tall, nothing moves above its edge: the 5th percentile of the starting row over the frames before the split is
-/// the band's edge (blank page rows only ever push the starting row further down, never up). After the collapse the
+/// consecutive informative frames, that row and the lowest row above it that stayed put, in analysis rows;
+/// `Learner::last_top_moving`, `last_top_fixed`). While the band is tall, nothing moves above its edge: the 5th
+/// percentile of the starting row over the frames before the split is the band's edge (blank page rows only ever push
+/// the starting row further down, never up). Blank page rows under a bar that never changes do the same, so the band's
+/// edge must also stay put on screen: the 95th percentile of the rows that stayed put before the split must be within
+/// `COLLAPSE_STEP` of the edge (review f1: a 64 px blank margin under a 48 px bar while the view pans read as a band to
+/// row 128, with the bar's text ending at row 29). After the collapse the
 /// page shows above that edge in most frames, and the 10th percentile of the starting row afterwards is the new,
 /// shorter edge. The split is the one after which the most frames show the page above the old edge, moved on to the
 /// first frame that does; the step must be at least `COLLAPSE_STEP` native pixels, each side at least
@@ -136,7 +140,7 @@ impl Counts {
 /// analysis rows) is not a collapse, and neither is a series whose starting row keeps falling to the top of the
 /// region in the frames before any split (the translucent bars and page headers of new_ip_1, new_ip_3 and pub_6,
 /// where it ranges over 2–130 rows): their 5th percentile leaves no room for a step.
-pub fn band_collapse(series: &[(u32, u32)], factor: u32) -> Option<Collapse> {
+pub fn band_collapse(series: &[(u32, u32, Option<u32>)], factor: u32) -> Option<Collapse> {
     let n = series.len();
     let segment = COLLAPSE_SEGMENT.max(n / 10);
     if n < 2 * segment {
@@ -144,12 +148,19 @@ pub fn band_collapse(series: &[(u32, u32)], factor: u32) -> Option<Collapse> {
     }
     let f = factor.max(1) as f64;
     let step = (COLLAPSE_STEP / f).ceil() as u32;
-    // The rows before and after the split, counted as the split moves on.
-    let max = series.iter().map(|s| s.1).max().unwrap_or(0);
-    let (mut before, mut after) = (Counts::new(max), Counts::new(max));
+    // The rows before and after the split, and the fixed edges before it, counted as the split moves on.
+    let max = series
+        .iter()
+        .map(|s| s.1.max(s.2.unwrap_or(0)))
+        .max()
+        .unwrap_or(0);
+    let (mut before, mut after, mut edges) = (Counts::new(max), Counts::new(max), Counts::new(max));
     for (i, s) in series.iter().enumerate() {
         if i < segment {
             before.add(s.1, 1);
+            if let Some(e) = s.2 {
+                edges.add(e, 1);
+            }
         } else {
             after.add(s.1, 1);
         }
@@ -157,10 +168,17 @@ pub fn band_collapse(series: &[(u32, u32)], factor: u32) -> Option<Collapse> {
     let mut best: Option<(f64, usize, u32, u32)> = None;
     for k in segment..=n - segment {
         if k > segment {
-            before.add(series[k - 1].1, 1);
-            after.add(series[k - 1].1, -1);
+            let s = series[k - 1];
+            before.add(s.1, 1);
+            after.add(s.1, -1);
+            if let Some(e) = s.2 {
+                edges.add(e, 1);
+            }
         }
         let tall = before.quantile(0.05);
+        if edges.len() == 0 || edges.quantile(0.95) + step < tall {
+            continue;
+        }
         // The frames after the split that show the page above the old edge: `m + 1 < tall`.
         let open = after.below(tall.saturating_sub(1)) as f64 / after.len() as f64;
         let short = after.quantile(0.10);
@@ -305,13 +323,14 @@ mod tests {
         assert_eq!(epoch_index(&[0], 7), 0);
     }
 
-    fn frames(levels: &[(usize, u32)]) -> Vec<(u32, u32)> {
+    /// Frames at each `(count, level)`: the page starts at `level`, and a bar's edge stays put right above it.
+    fn frames(levels: &[(usize, u32)]) -> Vec<(u32, u32, Option<u32>)> {
         let mut out = Vec::new();
         for &(n, level) in levels {
             for i in 0..n {
                 // Blank page rows push the starting row down by a few rows now and then, never up.
                 let gap = [0, 0, 3, 0, 9, 0, 1, 0, 0, 22][i % 10];
-                out.push((out.len() as u32, level + gap));
+                out.push((out.len() as u32, level + gap, level.checked_sub(1)));
             }
         }
         out
@@ -356,6 +375,34 @@ mod tests {
                 short: 48.0
             })
         );
+    }
+
+    // Failure cases (review f1, scenarios margin-under-bar and pan-under-bar): the view pans along the top under a bar
+    // that never changes, so the page starts lower than the bar's edge (a 64 px blank margin: row 128 against the
+    // bar's text ending at 29; no margin, the page's own blank top rows: 73 against 29) and nothing stays put just
+    // above where it starts. Once the page scrolls it starts right under the bar, and the margin read as a taller bar
+    // collapsing gave the page's top rows to the bar.
+    #[test]
+    fn a_blank_page_margin_under_a_bar_is_not_a_collapsing_band() {
+        let measured = |tall: u32, short: u32| -> Vec<(u32, u32, Option<u32>)> {
+            (0..80u32)
+                .map(|i| {
+                    if i < 30 {
+                        (i, tall, Some(29))
+                    } else {
+                        (i, short, Some(short - 1))
+                    }
+                })
+                .collect()
+        };
+        assert_eq!(band_collapse(&measured(128, 48), 1), None);
+        assert_eq!(band_collapse(&measured(73, 48), 1), None);
+        // A band without anything that stays put above the page is no evidence of a bar either.
+        let blank: Vec<_> = frames(&[(30, 96), (20, 48)])
+            .into_iter()
+            .map(|(f, m, _)| (f, m, None))
+            .collect();
+        assert_eq!(band_collapse(&blank, 1), None);
     }
 
     /// A seeded xorshift, for series the tests make up.
@@ -408,7 +455,7 @@ mod tests {
 
     /// [`band_collapse`] as it was written first, sorting both sides of every split: what the incremental counts must
     /// give.
-    fn band_collapse_sorted(series: &[(u32, u32)], factor: u32) -> Option<Collapse> {
+    fn band_collapse_sorted(series: &[(u32, u32, Option<u32>)], factor: u32) -> Option<Collapse> {
         fn quantile(values: &mut [u32], q: f64) -> u32 {
             values.sort_unstable();
             values[((values.len() - 1) as f64 * q).floor() as usize]
@@ -425,6 +472,10 @@ mod tests {
             let mut before: Vec<u32> = series[..k].iter().map(|s| s.1).collect();
             let mut after: Vec<u32> = series[k..].iter().map(|s| s.1).collect();
             let tall = quantile(&mut before, 0.05);
+            let mut edges: Vec<u32> = series[..k].iter().filter_map(|s| s.2).collect();
+            if edges.is_empty() || quantile(&mut edges, 0.95) + step < tall {
+                continue;
+            }
             let open = after.iter().filter(|&&m| m + 1 < tall).count() as f64 / after.len() as f64;
             let short = quantile(&mut after, 0.10);
             if tall < short + step || open < COLLAPSE_OPEN {
@@ -446,8 +497,8 @@ mod tests {
     // Copying and sorting both sides of the series at every split made a recording twice as long take four times as
     // long (36,000 informative frames, ten minutes at 60 fps: 2.9 s natively). Failure cases for the counts that
     // replace the sorts: a split, a quantile or the share of frames above the edge that differs from the sorts' on
-    // bands that collapse, that hold, that grow, at rows 0 and 1 (where `m + 1 < tall` admits nothing), and at factors
-    // 1 and 4.
+    // bands that collapse, that hold, that grow, with and without a fixed edge, at rows 0 and 1 (where `m + 1 < tall`
+    // admits nothing), and at factors 1 and 4.
     #[test]
     fn a_collapse_is_found_where_sorting_every_split_finds_it() {
         let mut next = random(11);
@@ -456,8 +507,8 @@ mod tests {
             let n = 20 + next(300) as usize;
             let at = n / 4 + next(n as u32 / 2) as usize;
             let (tall, short) = (next(140), next(140));
-            let noise = next(12);
-            let series: Vec<(u32, u32)> = (0..n)
+            let (noise, edge) = (next(12), next(4));
+            let series: Vec<(u32, u32, Option<u32>)> = (0..n)
                 .map(|i| {
                     let level = if i < at { tall } else { short };
                     let m = if next(10) == 0 {
@@ -465,7 +516,12 @@ mod tests {
                     } else {
                         level + next(noise + 1)
                     };
-                    (i as u32, m)
+                    let e = match edge {
+                        0 => None,
+                        1 => Some(next(160)),
+                        _ => level.checked_sub(1 + next(3)),
+                    };
+                    (i as u32, m, e)
                 })
                 .collect();
             for factor in [1, 4] {

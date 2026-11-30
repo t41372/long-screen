@@ -95,6 +95,10 @@ pub struct Learner {
     /// as many as the other way) — where the moving page started below whatever stays on top in that frame. `None`
     /// without a moving model or such a row. `regions::band_collapse` reads it frame by frame.
     pub last_top_moving: Option<u32>,
+    /// For the same field: the lowest analysis row above `last_top_moving` (or within the upper 45% without one) where
+    /// staying put explained the sampled pixels clearly better than the moving model (the same test the other way
+    /// round): the lower edge of what stays on top, a bar's edge or text. Blank rows vote neither way.
+    pub last_top_fixed: Option<u32>,
     /// Displacement used for the latest informative pair's per-pixel votes.
     pub(crate) last_page_step: Option<(i32, i32)>,
 }
@@ -132,6 +136,7 @@ impl Learner {
             native_col_mean: Vec::new(),
             native_frames: 0,
             last_top_moving: None,
+            last_top_fixed: None,
             last_page_step: None,
             native_width: 0,
             native_height: 0,
@@ -259,6 +264,7 @@ impl Learner {
             }
         }
         self.last_top_moving = None;
+        self.last_top_fixed = None;
         self.last_page_step = None;
         if let Some(moving) = moving {
             let (mut fixed_votes, mut moving_votes) = (vec![0u32; height], vec![0u32; height]);
@@ -293,6 +299,11 @@ impl Learner {
             let upper = (height as f64 * 0.45) as usize;
             self.last_top_moving = (0..upper)
                 .find(|&y| moving_votes[y] >= 3 && moving_votes[y] > 2 * fixed_votes[y])
+                .map(|y| y as u32);
+            let top = self.last_top_moving.map_or(upper, |t| t as usize);
+            self.last_top_fixed = (0..top)
+                .rev()
+                .find(|&y| fixed_votes[y] >= 3 && fixed_votes[y] > 2 * moving_votes[y])
                 .map(|y| y as u32);
         }
         true
