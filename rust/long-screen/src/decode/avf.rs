@@ -323,29 +323,37 @@ unsafe fn presented_frames(track: &AVAssetTrack) -> Option<u64> {
         return None;
     }
     let cursor = track.makeSampleCursorAtFirstSampleInDecodeOrder()?;
-    let mut count = 0u64;
+    let mut times = Vec::new();
     loop {
         let pts = cursor.presentationTimeStamp();
         if pts.timescale <= 0 {
             return None;
         }
-        // pts ∈ [start, start + length), on the common denominator of the three timescales.
-        let (p, s, l) = (
-            pts.timescale as i128,
-            start.timescale as i128,
-            length.timescale as i128,
-        );
-        let at = pts.value as i128 * s * l;
-        let from = start.value as i128 * p * l;
-        let span = length.value as i128 * p * s;
-        if at >= from && at < from + span {
-            count += 1;
-        }
+        times.push((pts.value as i128, pts.timescale as i128));
         if cursor.stepInDecodeOrderByCount(1) != 1 {
             break;
         }
     }
+    let end = (
+        start.value as i128 * length.timescale as i128
+            + length.value as i128 * start.timescale as i128,
+        start.timescale as i128 * length.timescale as i128,
+    );
+    let count = presented(times, (start.value as i128, start.timescale as i128), end);
     (count > 0).then_some(count)
+}
+
+/// How many of the samples presented at `times` (value, timescale) show inside the edit `[start, end)`. A sample shows
+/// until the next one in presentation order starts, so the one on screen when the edit begins counts although it
+/// starts before it, as AVFoundation presents it; the last sample counts when it starts before the end.
+fn presented(mut times: Vec<(i128, i128)>, start: (i128, i128), end: (i128, i128)) -> u64 {
+    let before = |a: (i128, i128), b: (i128, i128)| a.0 * b.1 < b.0 * a.1;
+    times.sort_by(|&a, &b| (a.0 * b.1).cmp(&(b.0 * a.1)));
+    (0..times.len())
+        .filter(|&i| {
+            before(times[i], end) && times.get(i + 1).is_none_or(|&next| before(start, next))
+        })
+        .count() as u64
 }
 
 fn seconds(t: CMTime) -> f64 {
@@ -370,5 +378,30 @@ impl Drop for AvfDecoder {
     fn drop(&mut self) {
         // SAFETY: as in `decode`.
         unsafe { self.reader.reader.cancelReading() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::presented;
+
+    #[test]
+    fn a_frame_on_screen_when_the_edit_begins_is_presented() {
+        // Frames at 40, 60, 80 and 100 (1/600 s); the edit [46, 100) starts inside the first.
+        let t = |v| (v, 600);
+        assert_eq!(
+            presented(vec![t(60), t(40), t(100), t(80)], t(46), t(100)),
+            3
+        );
+        // One that ends exactly where the edit starts is not, nor one that starts at its end.
+        assert_eq!(
+            presented(vec![t(40), t(60), t(80), t(100)], t(60), t(100)),
+            2
+        );
+        // Timescales may differ: the edit [23/300, 1/6) is [46, 100) in 1/600 s.
+        assert_eq!(
+            presented(vec![t(40), t(60), t(80), t(100)], (23, 300), (1, 6)),
+            3
+        );
     }
 }
