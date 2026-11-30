@@ -109,6 +109,136 @@ function narrowGlassCapsule(path: Point[], fps: number): Scenario {
   return scene;
 }
 
+/** A rigid page scrolled to its end, past it and back, where it rests; a thumbnail near the end finishes loading during
+ *  the bounce, so the resting view is its latest complete moment. A link status bubble (Chrome's, owner_1.53.20; hold_readme's
+ *  hover underline) covers the thumbnail's left margin and the page beside it:
+ *  - `from` 8: it appears only after the page has rested for 8 frames and stays to the end;
+ *  - `from` −3, `leave`: it is already up when the page comes to rest and goes when the page scrolls away from the end;
+ *  - `from` −3: it is already up when the page comes to rest and stays to the end. Every view of the page at rest has it,
+ *    so it is the page's last state there, and it reaches the print (known limit, as before the rule this guards);
+ *  - `pointer`: a text-selection I-beam instead of the bubble, beside the thumbnail from the rest's first frame; `from`
+ *    frames later the mouse nudges it 8 px, within the same block, and it stays to the end.
+ *  All but the third must not reach the print: a difference the rest did not arrive with, or that its block's later
+ *  views do not keep, is a transient over the page, not the page's settled state. */
+function restedHoverBubble(
+  W: number,
+  H: number,
+  HEADER: number,
+  from = 8,
+  name = 'rested-hover-bubble',
+  leave = false,
+  pointer = false,
+): Scenario {
+  const world = makeWorld(W, 1400, 271, 'article');
+  const path: Point[] = [];
+  for (const y of [0, 0, 0, 40, 110, 200, 300, 400, 500, 600, 700, 790, 870, 930, 975, 1000]) path.push({ x: 0, y });
+  for (const y of [1020, 1032, 1036, 1033, 1026, 1018, 1011, 1006, 1003, 1001]) path.push({ x: 0, y });
+  const rest = path.length;
+  for (let i = 0; i < (leave ? 12 : 24); i++) path.push({ x: 0, y: 1000 });
+  const left = path.length;
+  if (leave) {
+    for (const y of [960, 900, 830, 770, 730, 705]) path.push({ x: 0, y });
+    for (let i = 0; i < 12; i++) path.push({ x: 0, y: 700 });
+  }
+  // A thumbnail near the end finishes loading during the bounce: its final state is seen in a few moving frames and
+  // then at rest, where the resting view is its latest and corroborated moment.
+  const thumb = { x: 200, y: 1180, width: 150, height: 70 };
+  world.patch(0, thumb, (w) => w.fill({ x: 0, y: 0, width: thumb.width, height: thumb.height }, [205, 207, 212]));
+  world.patch(rest - 5, thumb, (w) => w.picture({ x: 0, y: 0, width: thumb.width, height: thumb.height }, 4243));
+  const bubble: Overlay = {
+    id: 'bubble',
+    kind: 'dynamic',
+    draw: (frame, index) => {
+      if (index < rest + from || (leave && index >= left)) return [];
+      const r = { x: 140, y: 236, width: 58, height: 52 };
+      fillRGBA(frame, r, [44, 46, 52]);
+      fillRGBA(frame, { x: r.x + 8, y: r.y + 22, width: 40, height: 6 }, [226, 228, 232]);
+      return [r];
+    },
+  };
+  const beam: Overlay = {
+    id: 'pointer',
+    kind: 'dynamic',
+    draw: (frame, index) => {
+      if (index < rest) return [];
+      const [x, y] = [index < rest + from ? 177 : 185, 249];
+      const parts = [{ x, y, width: 6, height: 2 }, { x: x + 2, y: y + 2, width: 2, height: 10 }, {
+        x,
+        y: y + 12,
+        width: 6,
+        height: 2,
+      }];
+      for (const r of parts) fillRGBA(frame, r, [22, 22, 22]);
+      return parts;
+    },
+  };
+  return {
+    name,
+    description: pointer
+      ? '页面滚到底、越界弹回后停住，停住时文字光标就在缩略图左边，停了一会儿鼠标一碰，光标挪了几个像素，一直留到最后。'
+      : leave
+      ? '页面滚到底、越界弹回后停住，停住前链接气泡就已出现，页面离开底部时消失。'
+      : from < 0
+      ? '页面滚到底、越界弹回后停住，停住前链接气泡就已出现，一直留到最后。'
+      : '页面滚到底、越界弹回后停稳，停了一会儿左下角才出现链接气泡，一直留到最后。',
+    width: W,
+    height: H,
+    background: [226, 229, 234],
+    layers: [{ id: 'body', viewport: { x: 0, y: HEADER, width: W, height: H - HEADER }, world, path, pageEdges: true }],
+    overlays: [fixedBand('header', { x: 0, y: 0, width: W, height: HEADER }, 271), pointer ? beam : bubble],
+    frames: constantFrames(path.length, 30),
+    expect: expect({
+      fragments: { body: 0 },
+      diagnostics: { present: [], absent: ['UNPLACED_FRAGMENT', 'PROCESSING_ERROR'] },
+      // The bubble over the page at rest from the first frame of the rest to the last: 58 × 52 px.
+      ...(from < 0 && !leave ? { maxContaminatedOverlay: 3016, maxContaminatedOverlayRecoverable: 3016 } : {}),
+    }),
+  };
+}
+
+/** The lower message lags the page during the outward drag. At rest its link
+ *  clears the composer. An earlier, lower copy remains visible only during the bounce. */
+function settledGlassThread(): Scenario {
+  const path = linearPath([{ x: 0, y: 0 }, { x: 0, y: 800 }], [50]);
+  for (const y of [816, 837, 855, 872, 880, 879, 876, 872, 865, 856, 844, 833, 824, 816, 810, 805, 801, 799, 798]) {
+    path.push({ x: 0, y });
+  }
+  const settle = path.length - 1;
+  for (let i = 0; i < 14; i++) path.push({ x: 0, y: 798 });
+  const scene = insetGlassFooter(path, 60), world = scene.layers[0].world;
+  const rect = { x: 42, y: 1090, width: 300, height: 250 };
+  const ink: RGB = [10, 89, 215];
+  const bubble = (w: World, y: number) => {
+    w.fill({ x: 0, y: 0, width: rect.width, height: rect.height }, [251, 250, 246]);
+    w.fill({ x: 9, y, width: 270, height: 110 }, [223, 225, 230]);
+    w.paragraph(20, y + 10, 240, 3, 491);
+    w.textLine(20, y + 75, 207, 793, ink);
+    w.fill({ x: 20, y: y + 89, width: 207, height: 2 }, ink);
+    w.fill({ x: 9, y: y + 108, width: 8, height: 8 }, [223, 225, 230]);
+  };
+  world.patch(0, rect, (w) => bubble(w, 94));
+  // As the spring returns, several distinct page poses see the settled phase, while
+  // the whole earlier bubble was observable below the eventual page edge.
+  world.patch(settle - 7, rect, (w) => bubble(w, 57));
+  scene.name = 'settled-glass-thread';
+  scene.description = '末条气泡在回弹时越过输入栏边缘，停稳后链接和下划线与输入栏相接。';
+  scene.expect = expect({
+    fragments: { answer: 0 },
+    framedBands: [{ edge: 'bottom', height: 96, frame: path.length - 1 }],
+    // Known remainder, 66 pixels: three glyph pieces at the right end of the paragraph's last line (x 288–305), where
+    // the bubble's move changes a few pixels a block. Reveal's sources for those blocks are frames 51–53 of the drag
+    // (the earlier phase), not the moment at rest.
+    framedEnding: {
+      frame: path.length - 1,
+      pageTop: 41,
+      height: scene.height + path[settle].y - path[0].y,
+      marker: ink,
+      maxWrong: 66,
+    },
+  });
+  return scene;
+}
+
 /** The lower material lags for five frames as the drag reverses. The same page,
  *  icons, outline and moving margin also exercise rigid travel and a short overlap. */
 export function floatingThread(mode: 'spring' | 'rigid' | 'thin' = 'spring'): Scenario {
@@ -448,6 +578,11 @@ export const SCENARIO_NAMES = [
   'narrow-glass-capsule',
   'bounced-glass-footer',
   'large-title-buttons',
+  'settled-glass-thread',
+  'rested-hover-bubble',
+  'rested-hover-bubble-leaves',
+  'rested-hover-bubble-early',
+  'rested-pointer-nudge',
 ] as const;
 export type ScenarioName = typeof SCENARIO_NAMES[number];
 /** Nested scrolling, which the engine does not reconstruct yet (docs/ARCHITECTURE.md §九): a scroll box that moves
@@ -1116,6 +1251,16 @@ export function buildScenario(name: ScenarioName | string): Scenario {
     }
     case 'inset-glass-footer':
       return insetGlassFooter(linearPath([{ x: 0, y: 0 }, { x: 0, y: 1248 }, { x: 0, y: 936 }, { x: 0, y: 936 }], [64, 16, 18]), 30);
+    case 'settled-glass-thread':
+      return settledGlassThread();
+    case 'rested-hover-bubble':
+      return restedHoverBubble(W, H, HEADER);
+    case 'rested-hover-bubble-leaves':
+      return restedHoverBubble(W, H, HEADER, -3, name, true);
+    case 'rested-hover-bubble-early':
+      return restedHoverBubble(W, H, HEADER, -3, name);
+    case 'rested-pointer-nudge':
+      return restedHoverBubble(W, H, HEADER, 8, name, false, true);
     case 'bounced-glass-footer':
       return bouncedGlassFooter(30);
     case 'narrow-glass-capsule':

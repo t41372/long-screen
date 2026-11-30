@@ -48,7 +48,7 @@ worldY = tileY * tileSize + inTileY
 
 `blockSize=16`，数组 row-major。`quality` 范围 0…255，来自未校准的启发式评分，不是正确率。`conflicts` 表示曾出现明显像素不一致；解决后不清除历史冲突标记。`frozen` 表示 stable 策略已锁定的时间块。
 
-`ownerFrame`：0 为尚无来源；其他值等于零基源帧索引 + 1。它是整个块的代表来源，**不保证块中每个像素都来自这帧**（例如边界部分被之后观察补齐）。需要原视频与 observations、temporal 账本联合审计，不能把它解释成逐像素来源证书。揭示阶段（docs/ARCHITECTURE.md §七）整块拷入的块，`ownerFrame` 改成拷贝来源那一帧；逐像素多数改写的块保持合成器原来的值。
+`ownerFrame`：0 为尚无来源；其他值等于零基源帧索引 + 1。它是整个块的代表来源，**不保证块中每个像素都来自这帧**（例如边界部分被之后观察补齐）。需要原视频与 observations、temporal 账本联合审计，不能把它解释成逐像素来源证书。揭示阶段（docs/ARCHITECTURE.md §七）整块拷入的块，`ownerFrame` 改成拷贝来源那一帧；逐像素多数改写的块、以及只改写一部分的块（页面停在尽头时被栏切开的块，只写停稳帧看得见的行），保持合成器原来的值。
 
 `observedPixels` 是覆盖数量。`conflictPixels` 是处理期间多次观察产生的累计差异计数，**不是最终图中互不重复的坏像素个数**。`uncertainPixels` 记录不确定观察首次补入的像素，后续质量改变并不使它成为严格最终错误统计。`provisionalPixels` 是当前仍未被修复的瞬态像素净数（世界一致性掩码找不到支持它的相邻帧、且至少有一个相邻帧与它矛盾——典型是屏幕坐标覆盖物：悬浮按钮、滚动条、鼠标指针、toast）；它会随后续观察涨落，不是单调递增的累计值，也不保证降到零（见 docs/ARCHITECTURE.md §七，以及 issue #2 记录的已知局限）。
 
@@ -62,7 +62,7 @@ worldY = tileY * tileSize + inTileY
 
 ## reveal/&lt;canvas&gt; ——内部记录，不导出
 
-揭示阶段为每张移动画布写一行 `reveal/<canvasId>`：`{ version: 1, gx, gy, bw, bh, source }`。`(gx, gy)` 是 16px 世界块网格的原点（块坐标，世界坐标除以 16 向下取整），`bw × bh` 是网格大小，`source` 是 row-major 的 `Int32Array`，每块一个值：非负数是这一块**整块**拷自的零基源帧（块里每个像素都来自这一帧），`-1` 是揭示没有改写、保持合成器像素的块，`-2` 是逐像素多数改写、像素可能来自多帧的块。和 `ownerFrame` 不同，非负值是逐像素来源的证明，`scripts/check-recording-oracles.py` 的完整时刻检查只认它。这一行同一份 `reveal-summary`（物体数、动态分量数、各类块数、耗时）一样留在本地存储里，**不在 `exportProject` 的 ZIP 里导出**。
+揭示阶段为每张移动画布写一行 `reveal/<canvasId>`：`{ version: 1, gx, gy, bw, bh, source }`。`(gx, gy)` 是 16px 世界块网格的原点（块坐标，世界坐标除以 16 向下取整），`bw × bh` 是网格大小，`source` 是 row-major 的 `Int32Array`，每块一个值：非负数是这一块**整块**拷自的零基源帧（块里每个像素都来自这一帧），`-1` 是揭示没有改写、保持合成器像素的块，`-2` 是像素可能来自多帧的块：逐像素多数改写的块，或只改写了一部分的块（页面停在尽头时被栏切开，停稳帧只写看得见的行，其余保持原样）。和 `ownerFrame` 不同，非负值是逐像素来源的证明，`scripts/check-recording-oracles.py` 的完整时刻检查只认它。这一行同一份 `reveal-summary`（物体数、动态分量数、各类块数、耗时）一样留在本地存储里，**不在 `exportProject` 的 ZIP 里导出**。
 
 ## 帧记录
 

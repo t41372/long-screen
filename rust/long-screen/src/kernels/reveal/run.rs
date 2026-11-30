@@ -17,6 +17,8 @@ use super::model::{self, LayerModel};
 use super::stats::Acc;
 use super::stats::{CellMap, LayerStats};
 use super::{tolerance, CanvasView, Footprint, Frame, BLOCK, CELL, TIER_FRINGE};
+use crate::kernels::overscroll::{self, Edges, Pose};
+use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pass {
@@ -92,6 +94,8 @@ pub struct Layer {
     last: Option<(usize, i64, i64)>,
     /// The run the selection passes have not voted yet: its last frame, decision and length.
     pending: Option<(u32, Decision, u32)>,
+    /// The write pass's first frame of the pending run, when the run rests at a page edge (`blocks::Rest`).
+    first: Option<Vec<u8>>,
 }
 
 impl Layer {
@@ -155,6 +159,8 @@ pub struct Reveal {
     pub canvases: Vec<Canvas>,
     /// Block copies the adapter owes the output since it last drained them.
     pub writes: Vec<BlockWrite>,
+    /// Each placed (canvas, layer)'s page edges, read from its poses as render reads them ([`Reveal::page_edges`]).
+    edges: HashMap<(usize, usize), Edges>,
 }
 
 /// This frame's footprint mask of a decision's layer: the layer's label mask, copied only when the frame occludes
@@ -217,7 +223,46 @@ impl Reveal {
             layers: Vec::new(),
             canvases: Vec::new(),
             writes: Vec::new(),
+            edges: HashMap::new(),
         }
+    }
+
+    /// Reads each placed (canvas, layer)'s page edges from its poses in frame order, `plans[i]` being frame `i`'s
+    /// decisions, with [`overscroll::page_edges`] over the layer's rectangle, as render does for the compositor. A
+    /// decision whose pose sits at an edge shows all of the page that side ever shows at rest.
+    pub fn page_edges(&mut self, plans: &[Vec<Decision>]) {
+        let mut tracks: HashMap<(usize, usize), Vec<Pose>> = HashMap::new();
+        for (frame, ds) in plans.iter().enumerate() {
+            for d in ds {
+                tracks.entry((d.canvas, d.layer)).or_default().push(Pose {
+                    frame: frame as u32,
+                    x: d.x,
+                    y: d.y,
+                });
+            }
+        }
+        self.edges = tracks
+            .into_iter()
+            .filter_map(|(key, track)| {
+                let l = self.layers.get(key.1)?;
+                let found = overscroll::page_edges(&track, l.width as i64, l.height as i64);
+                (!found.is_empty()).then_some((key, found))
+            })
+            .collect();
+    }
+
+    /// The sides ([`overscroll::SIDES`] order) at which a decision's pose rests at its page's edge.
+    fn resting(&self, d: &Decision) -> [bool; 4] {
+        self.edges
+            .get(&(d.canvas, d.layer))
+            .map_or([false; 4], |e| {
+                [
+                    e.top == Some(d.y),
+                    e.bottom == Some(d.y),
+                    e.left == Some(d.x),
+                    e.right == Some(d.x),
+                ]
+            })
     }
 
     pub fn add_layer(&mut self, x: i64, y: i64, width: usize, height: usize, code: u8) -> usize {
@@ -236,6 +281,7 @@ impl Reveal {
             zone: Vec::new(),
             last: None,
             pending: None,
+            first: None,
         });
         self.layers.len() - 1
     }
@@ -374,6 +420,16 @@ impl Reveal {
                                 want[i - 1] = true;
                             }
                         }
+                        // The first frame of a run resting at a page edge, which the context veto compares with.
+                        if self.pass == Pass::Write
+                            && run[l] == 1
+                            && ds
+                                .iter()
+                                .find(|d| d.layer == l)
+                                .is_some_and(|d| self.resting(d).contains(&true))
+                        {
+                            want[i] = true;
+                        }
                     }
                     prev = seen;
                 }
@@ -473,6 +529,10 @@ impl Reveal {
                 }
                 for (d, run) in fresh {
                     let l = d.layer;
+                    if run == 1 {
+                        let keep = self.pass == Pass::Write && self.resting(&d).contains(&true);
+                        self.layers[l].first = keep.then(|| current.map(<[u8]>::to_vec)).flatten();
+                    }
                     self.layers[l].pending = Some((index, d, run));
                 }
             }
@@ -506,6 +566,13 @@ impl Reveal {
             width: w,
             height: h,
         };
+        // The run ends with this vote; only a run that stood still (`before`) has a first frame apart from this one.
+        let first = self.layers[d.layer].first.take();
+        let first = before.and(first.as_deref()).map(|rgba| Frame {
+            rgba,
+            width: w,
+            height: h,
+        });
         let Some(m) = self.layers[d.layer].model.as_mut() else {
             return;
         };
@@ -570,6 +637,7 @@ impl Reveal {
             tier: &tiers,
         };
         let _ = labels;
+        let rest = self.resting(d);
         let c = &mut self.canvases[d.canvas];
         match self.pass {
             Pass::Agree => {
@@ -596,6 +664,10 @@ impl Reveal {
                         index,
                         &c.main,
                         &mut self.writes,
+                        blocks::Rest {
+                            sides: rest,
+                            first: first.as_ref(),
+                        },
                     );
                     for w in &mut self.writes[start..] {
                         w.canvas = d.canvas as u32;
@@ -727,10 +799,11 @@ mod tests {
             drop(r);
         }
         // Not so far above real use that an ordinary recording would be refused: the reveal measured 5.7 bytes per
-        // canvas pixel over the 87 fragment canvases of a 3K recording, fallback state included.
+        // canvas pixel over the 87 fragment canvases of a 3K recording, fallback state included, before each block
+        // kept its latest view as well (48 bytes a block, 0.19 a pixel).
         let per_pixel = canvas_bytes(3001, 2002) as f64 / (3001.0 * 2002.0);
         assert!(
-            (4.0..7.0).contains(&per_pixel),
+            (4.0..7.5).contains(&per_pixel),
             "{per_pixel} bytes per canvas pixel"
         );
     }

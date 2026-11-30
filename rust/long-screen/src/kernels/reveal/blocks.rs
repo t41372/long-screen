@@ -232,6 +232,8 @@ const SHIFTED: u32 = 3;
 pub struct Consensus {
     pub grid: Grid,
     pub sig: Vec<[u8; 3]>,
+    /// Each block's latest view, in the order the votes came: what the recording last showed there.
+    pub latest: Vec<[u8; 3]>,
     count: Vec<i16>,
     pub vote: Vec<BlockVote>,
     /// Raw changes that also admit a small rigid phase interpretation.
@@ -247,6 +249,7 @@ impl Consensus {
         Self {
             grid,
             sig: vec![[0; 3]; n * CELLS],
+            latest: vec![[0; 3]; n * CELLS],
             count: vec![0; n * CELLS],
             phase_explained: vec![0; n],
             viewport: (0, 0),
@@ -284,6 +287,7 @@ impl Consensus {
         let rows = by1 - by0;
         let chunks = crate::kernels::pool::chunks_for(rows * (bx1 - bx0), 64);
         let grid = self.grid;
+        let latest_p = crate::kernels::pool::SyncPtr(self.latest.as_mut_ptr());
         let (sig_p, count_p, vote_p, phase_p) = (
             crate::kernels::pool::SyncPtr(self.sig.as_mut_ptr()),
             crate::kernels::pool::SyncPtr(self.count.as_mut_ptr()),
@@ -302,6 +306,9 @@ impl Consensus {
                         continue;
                     };
                     // SAFETY: chunk `k` owns block rows by0+split(k)..by0+split(k+1); each block's state is its own.
+                    unsafe { std::slice::from_raw_parts_mut(latest_p.get().add(b * CELLS), CELLS) }
+                        .copy_from_slice(&sig);
+                    // SAFETY: as above.
                     let (cand, count, v) = unsafe {
                         (
                             std::slice::from_raw_parts_mut(sig_p.get().add(b * CELLS), CELLS),
@@ -388,6 +395,36 @@ pub(super) fn contradicts(
         && (d.0 > CHANGED || d.1 > SHIFTED)
         && !small_phase_agrees(sig, reference)
         && !settled()
+}
+
+/// At a rest at the page's edge, whether a context block's difference from its consensus (`sig` against `reference`) is
+/// the page's settled state rather than something over it: the rest's first frame already showed it (`first`, that
+/// frame's view of the block; `None` for a frame that did not stand still), differing from the consensus and not from
+/// `sig`, and the block's latest view in the recording (`latest`) still does. The consensus at an edge is mostly the
+/// spring's frames, so the page at rest may differ from it all through the rest; a bubble or a hover underline appears
+/// after the page stops, or goes before the recording leaves the block, and a pointer there when the page stopped moves
+/// within it (any difference at the first frame once passed).
+fn settled_at_rest(
+    sig: &BlockSignature,
+    reference: &[[u8; 3]],
+    first: Option<&BlockSignature>,
+    latest: &[[u8; 3]],
+    tau: i32,
+) -> bool {
+    first.is_some_and(|f| {
+        contradicts(f, reference, tau, || false) && !contradicts(sig, f, tau, || false)
+    }) && !contradicts(sig, latest, tau, || false)
+}
+
+/// Where a voting frame stands against its page's edges.
+#[derive(Clone, Copy, Default)]
+pub struct Rest<'a> {
+    /// The sides ([`crate::kernels::overscroll::SIDES`] order: top, bottom, left, right) at which the frame's pose
+    /// rests at its page's edge.
+    pub sides: [bool; 4],
+    /// The first frame of the still run the voting frame ends, when the run rests at an edge and lasted two frames
+    /// or more.
+    pub first: Option<&'a Frame<'a>>,
 }
 
 /// Whether the stationary run's previous frame shows block (wx0, wy0) as `sig` does, within codec noise.
@@ -482,6 +519,24 @@ impl CellRef for Consensus {
 }
 
 mod moments;
+
+/// The rectangle of a footprint's owned pixels in screen coordinates: left, top, right, bottom (exclusive), or None
+/// when it owns nothing.
+fn owned_extent(footprint: &Footprint<'_>) -> Option<(i64, i64, i64, i64)> {
+    let (w, h) = (footprint.width, footprint.height);
+    let row = |y: usize| &footprint.mask[y * w..(y + 1) * w];
+    let top = (0..h).find(|&y| row(y).iter().any(|&m| m != 0))?;
+    let bottom = (0..h).rev().find(|&y| row(y).iter().any(|&m| m != 0))? + 1;
+    let column = |x: usize| (top..bottom).any(|y| footprint.mask[y * w + x] != 0);
+    let left = (0..w).find(|&x| column(x))?;
+    let right = (0..w).rev().find(|&x| column(x))? + 1;
+    Some((
+        footprint.x + left as i64,
+        footprint.y + top as i64,
+        footprint.x + right as i64,
+        footprint.y + bottom as i64,
+    ))
+}
 
 type BlockSignature = [[u8; 3]; CELLS];
 
@@ -703,6 +758,8 @@ pub struct BlockWrite {
     pub sy: i64,
     pub frame: u32,
     pub kind: Kind,
+    /// The pixels to copy, one bit per column of each row (bit `x` for column `x`); `None` copies the whole block.
+    pub rows: Option<[u16; BLOCK]>,
 }
 
 /// A block written at the end: RGBA with alpha 0 on pixels that keep the compositor's value.
@@ -876,9 +933,9 @@ pub struct Output {
     pub components: Vec<Component>,
 }
 
-/// Bytes a consensus holds per block (signatures and counts of its cells, and its vote).
+/// Bytes a consensus holds per block (signatures, latest views and counts of its cells, and its vote).
 pub const CONSENSUS_BLOCK_BYTES: usize = CELLS
-    * (std::mem::size_of::<[u8; 3]>() + std::mem::size_of::<i16>())
+    * (2 * std::mem::size_of::<[u8; 3]>() + std::mem::size_of::<i16>())
     + std::mem::size_of::<BlockVote>()
     + std::mem::size_of::<u16>();
 /// Bytes an output holds per block, counting a held view for every block (the most the write pass can hold); its
@@ -988,6 +1045,7 @@ impl Output {
         frame_index: u32,
         main: &(dyn CellRef + Sync),
         writes: &mut Vec<BlockWrite>,
+        rest: Rest<'_>,
     ) {
         self.coobserve(
             c,
@@ -1013,11 +1071,49 @@ impl Output {
                 sy: wy0 - pose.1,
                 frame: frame_index,
                 kind,
+                rows: None,
             }
+        };
+        // The pixels of block `b` the footprint owns on screen, one bit per column of each row.
+        let owned_rows = |b: usize| {
+            let (wx0, wy0) = grid.origin(b);
+            let mut rows = [0u16; BLOCK];
+            for (r, bits) in rows.iter_mut().enumerate() {
+                let y = wy0 - pose.1 + r as i64 - footprint.y;
+                if y < 0 || y >= footprint.height as i64 {
+                    continue;
+                }
+                for x in 0..BLOCK {
+                    let fx = wx0 - pose.0 + x as i64 - footprint.x;
+                    if (0..footprint.width as i64).contains(&fx)
+                        && footprint.mask[y as usize * footprint.width + fx as usize] != 0
+                    {
+                        *bits |= 1 << x;
+                    }
+                }
+            }
+            rows
         };
         // A complete moment outranks every partial cover. Within complete observations, use context, cleanliness,
         // temporal corroboration and visibility before recency. Without a complete view the widest partial cover
         // remains a best effort; it does not establish a complete epoch.
+        //
+        // A frame whose page rests at one of its edges (`rest`, in `overscroll::SIDES` order: top, bottom, left,
+        // right) shows all the page can show on that side: the rows its footprint does not reach there, behind a
+        // fixed bar or past the screen, come into view only while the page is pulled past its end, and a springing
+        // page is then at another phase. Blocks that cannot be seen whole within the footprint on such a side do not
+        // count against the frame's moment.
+        let at_edge = rest.sides.contains(&true);
+        let owned = at_edge.then(|| owned_extent(footprint)).flatten();
+        let beyond = |wx0: i64, wy0: i64| {
+            owned.is_some_and(|(left, top, right, bottom)| {
+                let b = BLOCK as i64;
+                (rest.sides[0] && wy0 < pose.1 + top)
+                    || (rest.sides[1] && wy0 + b > pose.1 + bottom)
+                    || (rest.sides[2] && wx0 < pose.0 + left)
+                    || (rest.sides[3] && wx0 + b > pose.0 + right)
+            })
+        };
         for comp in self.components.iter_mut() {
             let (x, y) = grid.origin(comp.by * grid.bw + comp.bx);
             if x + (comp.bw * BLOCK) as i64 <= footprint.x + pose.0
@@ -1028,14 +1124,20 @@ impl Output {
                 continue;
             }
             let mut covered = Vec::new();
-            let may_complete = x >= footprint.x + pose.0
-                && y >= footprint.y + pose.1
-                && x + (comp.bw * BLOCK) as i64 <= footprint.x + pose.0 + footprint.width as i64
-                && y + (comp.bh * BLOCK) as i64 <= footprint.y + pose.1 + footprint.height as i64
-                && x >= pose.0
-                && y >= pose.1
-                && x + (comp.bw * BLOCK) as i64 <= pose.0 + frame.width as i64
-                && y + (comp.bh * BLOCK) as i64 <= pose.1 + frame.height as i64;
+            let (x1, y1) = (x + (comp.bw * BLOCK) as i64, y + (comp.bh * BLOCK) as i64);
+            let inside = [
+                y >= footprint.y + pose.1 && y >= pose.1,
+                y1 <= footprint.y + pose.1 + footprint.height as i64
+                    && y1 <= pose.1 + frame.height as i64,
+                x >= footprint.x + pose.0 && x >= pose.0,
+                x1 <= footprint.x + pose.0 + footprint.width as i64
+                    && x1 <= pose.0 + frame.width as i64,
+            ];
+            let may_complete =
+                (0..4).all(|side| inside[side] || (rest.sides[side] && owned.is_some()));
+            let mut out_of_reach = 0;
+            // Blocks out of reach that the footprint shows in part: the rows the page at rest shows.
+            let mut partial: Vec<(usize, [u16; BLOCK])> = Vec::new();
             let mut moment = Vec::with_capacity(if may_complete {
                 comp.dynamic.iter().filter(|&&v| v).count()
             } else {
@@ -1063,28 +1165,47 @@ impl Output {
                     if comp.dynamic[k] {
                         dynamic_index += 1;
                     }
+                    if beyond(wx0, wy0) {
+                        out_of_reach += 1;
+                        let rows = owned_rows(b);
+                        if rows.iter().any(|&r| r != 0) {
+                            partial.push((b, rows));
+                        }
+                        continue;
+                    }
                     if let Some(t) = view(frame, footprint, tiers, pose, wx0, wy0, &mut sig) {
                         if t >= TIER_VEIL {
                             tier = tier.min(t);
                             // A cleaner relearned observation is not contradicted by a weaker first-pass reference.
                             if !comp.dynamic[k] && t as i8 <= c.vote[b].tier {
-                                tainted |= contradicts(
-                                    &sig,
-                                    &c.sig[b * CELLS..(b + 1) * CELLS],
-                                    tau,
-                                    || {
-                                        settled(
+                                let reference = &c.sig[b * CELLS..(b + 1) * CELLS];
+                                let contra = contradicts(&sig, reference, tau, || {
+                                    settled(
+                                        &sig,
+                                        still_previous,
+                                        footprint,
+                                        tiers,
+                                        pose,
+                                        wx0,
+                                        wy0,
+                                        tau,
+                                    )
+                                });
+                                tainted |= contra
+                                    && !(at_edge && {
+                                        let mut first = [[0u8; 3]; CELLS];
+                                        let first = rest.first.and_then(|f| {
+                                            view(f, footprint, tiers, pose, wx0, wy0, &mut first)
+                                                .map(|_| &first)
+                                        });
+                                        settled_at_rest(
                                             &sig,
-                                            still_previous,
-                                            footprint,
-                                            tiers,
-                                            pose,
-                                            wx0,
-                                            wy0,
+                                            reference,
+                                            first,
+                                            &c.latest[b * CELLS..(b + 1) * CELLS],
                                             tau,
                                         )
-                                    },
-                                );
+                                    });
                             }
                             if comp.dynamic[k] && may_complete {
                                 let mut prior = [[0u8; 3]; CELLS];
@@ -1117,9 +1238,10 @@ impl Output {
                 continue;
             }
             let blocks = comp.mask.iter().filter(|&&m| m).count();
-            let eligible = covered.len() == blocks;
+            let eligible = covered.len() + out_of_reach == blocks;
             let confirmed = eligible && compared == moment.len() && compared > 0 && stable;
-            if eligible {
+            // The dynamic signatures are kept in mask order; a moment that leaves some out cannot be compared with.
+            if eligible && out_of_reach == 0 {
                 comp.last_complete = moment;
             }
             // Registration phase can perturb a correct sample, so corroboration uses the source-noise tolerance.
@@ -1151,6 +1273,16 @@ impl Output {
                 self.kind[b] = Kind::Component;
                 self.frame[b] = frame_index as i32;
                 writes.push(block_write(b, Kind::Component));
+            }
+            // What a block cut by the page's edge at rest shows comes from the same moment; its other rows keep what
+            // was there, so its pixels may come from several frames.
+            for (b, rows) in partial.into_iter().filter(|_| eligible) {
+                self.kind[b] = Kind::Component;
+                self.frame[b] = MIXED;
+                writes.push(BlockWrite {
+                    rows: Some(rows),
+                    ..block_write(b, Kind::Component)
+                });
             }
         }
         let (bx0, by0, bx1, by1) = grid.span(footprint, pose);
@@ -1620,6 +1752,7 @@ mod tests {
                 i as u32,
                 &main,
                 &mut writes,
+                Rest::default(),
             );
         }
         out.frame.clone()
@@ -1846,6 +1979,7 @@ mod tests {
                 i as u32,
                 &main,
                 &mut writes,
+                Rest::default(),
             );
             for w in writes {
                 for row in 0..BLOCK {
@@ -1955,6 +2089,168 @@ mod tests {
         );
     }
 
+    // Failure cases for the context veto at a rest at a page edge (`settled_at_rest`): a difference over a block of the
+    // context is the page's settled state only when the rest arrived with it and the block's latest view keeps it. A
+    // single-frame run has no first frame (hold_readme's underline while the page slides along its top edge); a
+    // bubble that appears after the page stopped (rested-hover-bubble); one the rest arrived with but that later views
+    // of the block no longer show (rested-hover-bubble-leaves); the iMessage ending, where the spring left a consensus
+    // the page at rest differs from from its first frame to the end of the recording.
+    #[test]
+    fn a_difference_at_rest_is_the_page_only_from_the_rest_s_first_frame_to_the_block_s_latest_view(
+    ) {
+        let page = [[120u8, 120, 120]; CELLS];
+        let mut bubble = page;
+        for cell in bubble.iter_mut().take(10) {
+            *cell = [40, 42, 48];
+        }
+        let tau = 24;
+        assert!(contradicts(&bubble, &page, tau, || false));
+        assert!(
+            !settled_at_rest(&bubble, &page, None, &bubble, tau),
+            "no first frame"
+        );
+        assert!(
+            !settled_at_rest(&bubble, &page, Some(&page), &bubble, tau),
+            "appeared during the rest"
+        );
+        assert!(
+            !settled_at_rest(&bubble, &page, Some(&bubble), &page, tau),
+            "gone in later views"
+        );
+        assert!(
+            settled_at_rest(&bubble, &page, Some(&bubble), &bubble, tau),
+            "arrived with it, kept to the end"
+        );
+        // A text cursor over the block when the page stopped, nudged across it later. The rest arrived with a
+        // difference and ends with one, but not the same one.
+        let mut nudged = page;
+        for cell in nudged.iter_mut().skip(20).take(10) {
+            *cell = [40, 42, 48];
+        }
+        assert!(
+            !settled_at_rest(&bubble, &page, Some(&nudged), &bubble, tau),
+            "arrived with another difference"
+        );
+    }
+
+    /// Twenty changing blocks. Frame 0 sees them all at the old state; frame 1 sees the new state through a footprint
+    /// that `hide` cuts short, with `rest` saying which sides of frame 1 are at a page edge. Returns each block's frame.
+    fn moment_at_rest(hide: impl Fn(usize) -> bool, rest: [bool; 4]) -> Vec<i32> {
+        moment_writes(hide, rest).0
+    }
+
+    /// [`moment_at_rest`] with the block writes.
+    fn moment_writes(hide: impl Fn(usize) -> bool, rest: [bool; 4]) -> (Vec<i32>, Vec<BlockWrite>) {
+        let (width, height) = (80, 64);
+        let mut c = Consensus::new(Grid::covering(0, 0, width, height));
+        for v in &mut c.vote {
+            v.tier = TIER_CLEAN as i8;
+            v.clean_views = 4;
+            v.changed_views = 4;
+        }
+        let mut out = Output::new(&c, components(&c));
+        assert_eq!(out.components.len(), 1);
+        let whole = vec![1; width * height];
+        let short: Vec<u8> = (0..width * height)
+            .map(|i| u8::from(!hide(i / width)))
+            .collect();
+        let old = solid_frame(width, height, 80);
+        let new = solid_frame(width, height, 180);
+        let cov = vec![255; width * height / 8];
+        let main = CellMap::from_canvas(&CanvasView {
+            x: 0,
+            y: 0,
+            width,
+            height,
+            rgba: &old,
+            coverage: &cov,
+        });
+        let tiers = vec![TIER_CLEAN; width * height / 4];
+        let tm = TierMap {
+            x: 0,
+            y: 0,
+            cw: width / 2,
+            ch: height / 2,
+            tier: &tiers,
+        };
+        let mut writes = Vec::new();
+        for (i, (rgba, mask, sides)) in [(&old, &whole, [false; 4]), (&new, &short, rest)]
+            .into_iter()
+            .enumerate()
+        {
+            let fp = Footprint {
+                x: 0,
+                y: 0,
+                width,
+                height,
+                mask,
+            };
+            let frame = Frame {
+                rgba,
+                width,
+                height,
+            };
+            out.emit(
+                &c,
+                &frame,
+                None,
+                &fp,
+                &tm,
+                (0, 0),
+                24,
+                i as u32,
+                &main,
+                &mut writes,
+                Rest { sides, first: None },
+            );
+        }
+        (out.frame, writes)
+    }
+
+    #[test]
+    fn a_frame_resting_at_a_page_edge_is_complete_for_what_it_can_show() {
+        // The bottom block row is behind a bar while the page rests at its bottom edge: only a frame pulled past the
+        // edge saw it. The resting frame takes the rest of the component.
+        let frames = moment_at_rest(|y| y >= 48, [false, true, false, false]);
+        assert_eq!(&frames[..15], &[1; 15], "{frames:?}");
+        assert_eq!(&frames[15..], &[0; 5], "{frames:?}");
+    }
+
+    #[test]
+    fn the_same_view_away_from_a_page_edge_stays_partial() {
+        let frames = moment_at_rest(|y| y >= 48, [false; 4]);
+        assert_eq!(frames, vec![0; 20]);
+    }
+
+    #[test]
+    fn blocks_missing_on_another_side_still_count() {
+        // Resting at the bottom edge does not excuse the top block row.
+        let frames = moment_at_rest(|y| y < 16, [false, true, false, false]);
+        assert_eq!(frames, vec![0; 20]);
+    }
+
+    // Failure case (bc_ip4's last page row, settled-glass-thread's link): the bar starts half-way down the bottom
+    // block row, so those blocks cannot be seen whole at rest and do not count against the moment; left as they were,
+    // their upper half keeps a bounce frame's phase of the page right above the bar. The resting frame writes the rows
+    // its footprint shows, and the block is recorded as mixed.
+    #[test]
+    fn a_block_the_bar_cuts_at_rest_takes_the_rows_the_page_shows() {
+        let (frames, writes) = moment_writes(|y| y >= 56, [false, true, false, false]);
+        assert_eq!(&frames[..15], &[1; 15], "{frames:?}");
+        assert_eq!(&frames[15..], &[MIXED; 5], "{frames:?}");
+        let cut: Vec<&BlockWrite> = writes
+            .iter()
+            .filter(|w| w.frame == 1 && w.gy == 3)
+            .collect();
+        assert_eq!(cut.len(), 5);
+        let mut upper = [0u16; BLOCK];
+        upper[..8].fill(u16::MAX);
+        for w in cut {
+            assert_eq!(w.rows, Some(upper), "block ({}, {})", w.gx, w.gy);
+        }
+        assert!(writes.iter().filter(|w| w.gy < 3).all(|w| w.rows.is_none()));
+    }
+
     #[test]
     fn a_partial_later_view_does_not_split_a_complete_component_moment() {
         // Twenty changing blocks have a complete old state. A later state loses just one
@@ -2017,6 +2313,7 @@ mod tests {
                 i as u32,
                 &main,
                 &mut writes,
+                Rest::default(),
             );
         }
         assert!(
@@ -2091,6 +2388,7 @@ mod tests {
             0,
             &main,
             &mut writes,
+            Rest::default(),
         );
         out.emit(
             &c,
@@ -2103,6 +2401,7 @@ mod tests {
             1,
             &main,
             &mut writes,
+            Rest::default(),
         );
         let b = 5 * c.grid.bw + 5;
         assert_eq!(
@@ -2120,6 +2419,7 @@ mod tests {
             2,
             &main,
             &mut writes,
+            Rest::default(),
         );
         assert_eq!(
             out.frame[b], 2,
@@ -2186,6 +2486,7 @@ mod tests {
                 i as u32,
                 &main,
                 &mut writes,
+                Rest::default(),
             );
             assert_eq!(
                 out.frame[3 * c.grid.bw + 3],
@@ -2210,6 +2511,7 @@ mod tests {
             7,
             &main,
             &mut writes,
+            Rest::default(),
         );
         assert_eq!(out.frame[3*c.grid.bw+3],7,"the final stable state of a still run is corroborated without counting duplicate poses as votes");
     }
@@ -2271,6 +2573,7 @@ mod tests {
             0,
             &main,
             &mut writes,
+            Rest::default(),
         );
         let faded = solid_frame(size, size, 30);
         let edge = Frame {
@@ -2289,6 +2592,7 @@ mod tests {
             1,
             &main,
             &mut writes,
+            Rest::default(),
         );
         let b = 5 * c.grid.bw + 5;
         assert_eq!(
@@ -2312,6 +2616,7 @@ mod tests {
             2,
             &main,
             &mut writes,
+            Rest::default(),
         );
         assert_eq!(
             out.frame[b], 0,
@@ -2328,6 +2633,7 @@ mod tests {
             3,
             &main,
             &mut writes,
+            Rest::default(),
         );
         assert_eq!(
             out.frame[b], 3,
@@ -2395,6 +2701,7 @@ mod tests {
                     i as u32,
                     &main,
                     &mut writes,
+                    Rest::default(),
                 );
                 if i < 2 {
                     assert!(
@@ -2531,6 +2838,7 @@ mod tests {
             0,
             &main,
             &mut writes,
+            Rest::default(),
         );
         out.emit(
             &c,
@@ -2543,6 +2851,7 @@ mod tests {
             1,
             &main,
             &mut writes,
+            Rest::default(),
         );
         assert_eq!(
             out.frame[5], 0,
@@ -2645,6 +2954,7 @@ mod tests {
             0,
             &main,
             &mut writes,
+            Rest::default(),
         );
         out.emit(
             &c,
@@ -2657,6 +2967,7 @@ mod tests {
             1,
             &main,
             &mut writes,
+            Rest::default(),
         );
         assert_eq!(
             out.frame[5], 1,
@@ -2786,6 +3097,7 @@ mod tests {
             0,
             &main,
             &mut writes,
+            Rest::default(),
         );
         output.emit(
             &consensus,
@@ -2798,6 +3110,7 @@ mod tests {
             1,
             &main,
             &mut writes,
+            Rest::default(),
         );
         let block = 4 * consensus.grid.bw + 4;
         assert_eq!(
@@ -2914,6 +3227,7 @@ mod tests {
                 index as u32,
                 &main,
                 &mut writes,
+                Rest::default(),
             );
         }
         let block = 4 * consensus.grid.bw + (4 - consensus.grid.gx) as usize;
@@ -3031,6 +3345,7 @@ mod tests {
                 0,
                 &main,
                 &mut Vec::new(),
+                Rest::default(),
             );
             assert_ne!(
                 output.kind[target],
@@ -3057,6 +3372,7 @@ mod tests {
                 1,
                 &main,
                 &mut Vec::new(),
+                Rest::default(),
             );
             assert_eq!(
                 output.kind[target],

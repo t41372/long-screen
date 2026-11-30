@@ -74,6 +74,38 @@ async function checkResult(name: string, scenario: Scenario, result: RunResult):
   if (e.factor !== undefined) {
     assertEquals(result.engine.factor, e.factor, `${name}: analysis factor`);
   }
+  if (e.framedEnding) {
+    const { frame, pageTop, marker } = e.framedEnding;
+    const print = result.canvases.find((c) => c.kind === 'presentation' && c.fragment === 0)!;
+    assert(print, 'missing framed ending');
+    const truth = renderFrame(scenario, frame).image;
+    assertEquals(print.bounds.width, truth.width);
+    const start = print.bounds.height - truth.height;
+    const tiles = new TileStore(result.store, result.tileSize);
+    let y = 0, wrong = 0, copies = 0, expected = 0;
+    try {
+      for await (const row of rasterRows(tiles, print.id, print.bounds)) {
+        for (let x = 0; x < truth.width; x++) {
+          const at = x * 4;
+          if (row[at] === marker[0] && row[at + 1] === marker[1] && row[at + 2] === marker[2]) copies++;
+          if (y < start + pageTop) continue;
+          const i = ((y - start) * truth.width + x) * 4;
+          if (truth.data[i] === marker[0] && truth.data[i + 1] === marker[1] && truth.data[i + 2] === marker[2]) expected++;
+          if (
+            row[at] !== truth.data[i] || row[at + 1] !== truth.data[i + 1] || row[at + 2] !== truth.data[i + 2] ||
+            row[at + 3] !== truth.data[i + 3]
+          ) wrong++;
+        }
+        y++;
+      }
+    } finally {
+      tiles.free();
+    }
+    assert(expected > 0);
+    assertEquals(copies, expected, `${name}: one copy of the marker`);
+    assert(wrong <= (e.framedEnding.maxWrong ?? 0), `${name}: ${wrong} pixels of the settled page and bar differ`);
+    assertEquals(print.bounds.height, e.framedEnding.height, 'the upstream page is retained and the overshoot is absent');
+  }
   for (const band of e.framedBands ?? []) {
     const print = result.canvases.find((c) => c.kind === 'presentation' && c.fragment === 0);
     assert(print, `${name}: missing framed print`);
