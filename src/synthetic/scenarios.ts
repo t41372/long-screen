@@ -263,9 +263,9 @@ export function floatingThread(mode: 'spring' | 'rigid' | 'thin' = 'spring'): Sc
 }
 
 /** Pre-rendered static band drawn identically in every frame (status bar, toolbar, tab bar, sticky header). */
-export function fixedBand(id: string, rect: Rect, seed: number, colour: RGB = [38, 59, 51]): Overlay {
+export function fixedBand(id: string, rect: Rect, seed: number, colour: RGB = [38, 59, 51], ink: RGB = [250, 249, 242]): Overlay {
   const band = new World(rect.width, rect.height, colour);
-  band.textLine(18, Math.max(4, Math.round(rect.height / 2) - 9), Math.min(220, rect.width - 60), seed, [250, 249, 242], 1.2);
+  band.textLine(18, Math.max(4, Math.round(rect.height / 2) - 9), Math.min(220, rect.width - 60), seed, ink, 1.2);
   for (let k = 0; k < 4; k++) {
     band.fill(
       { x: rect.width - 40 - k * 28, y: Math.round(rect.height / 2) - 6, width: 12, height: 12 },
@@ -596,6 +596,9 @@ export const SCENARIO_NAMES = [
   'rested-hover-bubble-leaves',
   'rested-hover-bubble-early',
   'rested-pointer-nudge',
+  'margin-under-bar',
+  'pan-under-bar',
+  'light-toolbar-collapse',
 ] as const;
 export type ScenarioName = typeof SCENARIO_NAMES[number];
 /** Nested scrolling, which the engine does not reconstruct yet (docs/ARCHITECTURE.md §九): a scroll box that moves
@@ -1292,11 +1295,44 @@ export function buildScenario(name: ScenarioName | string): Scenario {
       return bouncedGlassFooter(30);
     case 'narrow-glass-capsule':
       return narrowGlassCapsule(linearPath([{ x: 0, y: 0 }, { x: 0, y: 1248 }, { x: 0, y: 936 }, { x: 0, y: 936 }], [64, 16, 18]), 30);
-    case 'toolbar-collapse': {
+    case 'margin-under-bar':
+    case 'pan-under-bar': {
+      // Failure cases for the top-band collapse (review f1): nothing moves above where the page starts, so a blank page
+      // margin under a bar that never changes (64 px), or the page's own blank top rows, while the view pans along the
+      // top, look like a taller bar that collapses once the page scrolls. The page's top rows were then given to the
+      // bar, off the print, which only the truth count sees.
+      const margin = name === 'margin-under-bar', world = makeWorld(900, 2400, 201, 'article');
+      if (margin) world.fill({ x: 0, y: 0, width: 900, height: 64 }, [236, 240, 244]);
+      const path = linearPath([{ x: 0, y: 0 }, { x: 180, y: 0 }, { x: 180, y: 1400 }], [30, 50]);
+      return {
+        name,
+        description: margin
+          ? '固定的顶栏下面，页面顶端有一条 64 px 的纯色留白；先横着平移，再往下滚。'
+          : '固定的顶栏下面紧接着页面；先沿页顶横着平移，再往下滚。',
+        width: W,
+        height: H,
+        background: [251, 250, 246],
+        layers: [body(world, path)],
+        overlays: [fixedBand('header', { x: 0, y: 0, width: W, height: HEADER }, 25)],
+        frames: frames(path.length),
+        expect: expect({ fragments: { body: 0 } }),
+      };
+    }
+    case 'toolbar-collapse':
+    case 'light-toolbar-collapse': {
       const world = makeWorld(900, 2400, 201, 'article');
       const path = linearPath([{ x: 0, y: 0 }, { x: 0, y: 1400 }], [50]);
-      const tall = fixedBand('header', { x: 0, y: 0, width: W, height: 96 }, 25),
-        short = fixedBand('header', { x: 0, y: 0, width: W, height: HEADER }, 25);
+      // `light-toolbar-collapse`: the bar in the page's own paper colour with dark text, so its lower half is blank
+      // rows that neither stay put nor move to the learner (a failure case for the band-edge condition in
+      // band_collapse: the lowest row that stays put is the bar's text, about 40 rows above its edge, unless page text
+      // passes right under the edge).
+      const light = name === 'light-toolbar-collapse', paper: RGB = [251, 250, 246], ink: RGB = [40, 44, 52];
+      const tall = light
+          ? fixedBand('header', { x: 0, y: 0, width: W, height: 96 }, 25, paper, ink)
+          : fixedBand('header', { x: 0, y: 0, width: W, height: 96 }, 25),
+        short = light
+          ? fixedBand('header', { x: 0, y: 0, width: W, height: HEADER }, 25, paper, ink)
+          : fixedBand('header', { x: 0, y: 0, width: W, height: HEADER }, 25);
       const viewports = path.map((_, index) => {
         const y = index < 30 ? 96 : HEADER;
         return { x: 0, y, width: W, height: H - y };
@@ -1319,7 +1355,9 @@ export function buildScenario(name: ScenarioName | string): Scenario {
       // page canvas: invented 48,360 px (620 × 78), checked only against a 10% limit.
       return {
         name,
-        description: '地址栏收起：正文可视区在录制中途变大，栏与页面按时期交接这条带。',
+        description: light
+          ? '浅色地址栏收起：栏与页面同色，栏下半截是空白；正文可视区在录制中途变大。'
+          : '地址栏收起：正文可视区在录制中途变大，栏与页面按时期交接这条带。',
         width: W,
         height: H,
         background: [251, 250, 246],

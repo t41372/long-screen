@@ -76,9 +76,10 @@ pub struct RegionLearner {
     /// The frame of the latest informative view that showed the floating bar at its rims, where
     /// `add_consecutive` named the frames: the view `footer_outlines` keeps once a later one replaces it.
     footer_shown_frame: Option<u32>,
-    /// Per consecutive informative pair: the later frame and the analysis row where the moving page started at the
-    /// top (`Learner::last_top_moving`), for `regions::band_collapse`.
-    top_series: Vec<(u32, u32)>,
+    /// Per consecutive informative pair: the later frame, the analysis row where the moving page started at the top
+    /// and the lowest row above it that stayed put (`Learner::last_top_moving`, `last_top_fixed`), for
+    /// `regions::band_collapse`.
+    top_series: Vec<(u32, u32, Option<u32>)>,
 }
 
 impl RegionLearner {
@@ -152,7 +153,8 @@ impl RegionLearner {
     ) -> bool {
         let informative = self.add(field, prev, current, native);
         if let (true, Some(row)) = (informative, self.learner.last_top_moving) {
-            self.top_series.push((frame, row));
+            self.top_series
+                .push((frame, row, self.learner.last_top_fixed));
         }
         if informative && native.is_some() && self.footer_outlines.last_shows() {
             self.footer_shown_frame = Some(frame);
