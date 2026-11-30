@@ -298,6 +298,52 @@ fn trimmed_clip() -> PathBuf {
     path
 }
 
+/// The VFR clip with its edit list starting 6 ticks (of 1/600 s) into its first frame, which is shown from 40 to 60:
+/// the first frame is on screen when the edit begins (hold_tc2_1, a Mac recording whose edit starts inside a frame).
+/// The movie timescale is 1000, so the edit is 10 movie ticks shorter and still ends where it did.
+fn straddled_clip() -> PathBuf {
+    let path = scratch("straddled.mp4");
+    if !path.exists() {
+        let mut bytes = std::fs::read(vfr_clip()).unwrap();
+        let at = bytes
+            .windows(4)
+            .position(|w| w == b"elst")
+            .expect("the muxer writes an edit list for a B-frame clip");
+        let entry = at + 12;
+        let duration = u32::from_be_bytes(bytes[entry..entry + 4].try_into().unwrap());
+        let media_time = i32::from_be_bytes(bytes[entry + 4..entry + 8].try_into().unwrap());
+        assert_eq!(media_time, 40, "the clip's B-frame delay");
+        bytes[entry..entry + 4].copy_from_slice(&(duration - 10).to_be_bytes());
+        bytes[entry + 4..entry + 8].copy_from_slice(&46i32.to_be_bytes());
+        std::fs::write(&path, bytes).unwrap();
+    }
+    path
+}
+
+// Failure case: AVFoundation presents the frame that is on screen when the edit begins although it starts before it,
+// and the expected count only took frames starting inside the edit, so the scan reported 383/382 on hold_tc2_1.
+#[test]
+fn an_edit_starting_inside_a_frame_expects_that_frame_where_it_is_presented() {
+    if !have_ffmpeg() {
+        eprintln!("skipped: no ffmpeg");
+        return;
+    }
+    let clip = straddled_clip();
+    for backend in std::iter::once(Backend::Ffmpeg).chain(system_backends()) {
+        let (decoder, frames) = decode_all(&clip, backend);
+        eprintln!(
+            "straddled: {backend:?} decodes {}, expects {:?}",
+            frames.len(),
+            decoder.info().frame_count
+        );
+        assert_eq!(
+            decoder.info().frame_count,
+            Some(frames.len() as u64),
+            "{backend:?} expects the frames it presents"
+        );
+    }
+}
+
 #[test]
 fn an_edit_list_trim_is_counted_the_way_each_backend_presents_it() {
     if !have_ffmpeg() {
