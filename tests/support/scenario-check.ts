@@ -57,13 +57,15 @@ export interface ScenarioReport {
  *  - Page the canvas holds where an overlay sat in every frame, which `verifyLayer` reports as contamination:
  *    chrome-everything (a 52 × 32 block), phone and thumb-beside-* (a 4–6 px column at the scrollbar).
  *  - Not explained yet, follow-ups: a 20 px column at an edge the whole page down, which the learner gives to a fixed
- *    strip (toolbar-collapse at the left edge, glass-tab-bar at both, panes at each pane's inner edge); map-pan-chips and
+ *    strip (toolbar-collapse and toolbar-returns at the left edge, glass-tab-bar at both, panes at each pane's inner
+ *    edge); map-pan-chips and
  *    map-sheet-corners (areas of the map); header-lag-collapse (44 rows above the page); phone and thumb-beside-margin
  *    (a corner near the bottom right). */
 export const TRUTH_RATCHETS: Record<string, Record<string, { missing?: number; invented?: number }>> = {
   'panes': { left: { missing: 13600 }, right: { missing: 15560 } },
   'phone': { body: { missing: 7153, invented: 538 } },
   'toolbar-collapse': { body: { missing: 35040 } },
+  'toolbar-returns': { body: { missing: 29040 } },
   'chrome-everything': { body: { invented: 1664 } },
   'glass-tab-bar': { body: { missing: 135952 } },
   'map-pan-chips': { body: { missing: 120887 } },

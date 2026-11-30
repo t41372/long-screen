@@ -599,6 +599,7 @@ export const SCENARIO_NAMES = [
   'margin-under-bar',
   'pan-under-bar',
   'light-toolbar-collapse',
+  'toolbar-returns',
 ] as const;
 export type ScenarioName = typeof SCENARIO_NAMES[number];
 /** Nested scrolling, which the engine does not reconstruct yet (docs/ARCHITECTURE.md §九): a scroll box that moves
@@ -1365,6 +1366,46 @@ export function buildScenario(name: ScenarioName | string): Scenario {
         overlays: [header],
         frames: frames(path.length),
         expect: expect({ fragments: { body: 0 }, framedBands: [{ edge: 'top', height: 96, frame: 0 }] }),
+      };
+    }
+    case 'toolbar-returns': {
+      // The bar of toolbar-collapse comes back: 96 rows for 30 frames, 48 while the page scrolls down to row 1100, 96
+      // again from frame 90 as the page scrolls back up (Safari shows its bar again on a scroll up). The learner finds
+      // the one collapse and gives the page a rect from row 18 with the bar's rows excluded in each epoch. Drift control
+      // compared anchor patches that had scrolled up under the bar, inside the rect but not the page, and put the page
+      // 1 px off from frame 52 on although odometry was exact: 157,929 mismatched pixels (review of PR #12), not caused
+      // by the bar's return (rust/long-screen/src/kernels/track/reacquire.rs::patches_clear_of).
+      const world = makeWorld(900, 2400, 201, 'article');
+      const raw = linearPath([{ x: 0, y: 0 }, { x: 0, y: 1100 }, { x: 0, y: 700 }], [90, 19]);
+      const tallAt = (i: number) => i < 30 || i >= 90;
+      const viewports = raw.map((_, i) => {
+        const y = tallAt(i) ? 96 : HEADER;
+        return { x: 0, y, width: W, height: H - y };
+      });
+      const layer: Layer = {
+        id: 'body',
+        viewport: viewports[0],
+        viewports,
+        world,
+        path: raw.map((p, i) => ({ x: p.x, y: p.y + viewports[i].y - viewports[0].y })),
+      };
+      const tall = fixedBand('header', { x: 0, y: 0, width: W, height: 96 }, 25),
+        short = fixedBand('header', { x: 0, y: 0, width: W, height: HEADER }, 25);
+      const header: Overlay = {
+        id: 'header',
+        kind: 'dynamic',
+        draw: (frame, index, time) => tallAt(index) ? tall.draw(frame, index, time) : short.draw(frame, index, time),
+      };
+      return {
+        name,
+        description: '地址栏收起又展开：往下滚时栏收起，往回滚时栏重新展开。',
+        width: W,
+        height: H,
+        background: [251, 250, 246],
+        layers: [layer],
+        overlays: [header],
+        frames: frames(raw.length),
+        expect: expect({ fragments: { body: 0 } }),
       };
     }
     case 'chrome-everything': {
