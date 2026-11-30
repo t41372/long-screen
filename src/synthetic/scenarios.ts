@@ -447,6 +447,7 @@ export const SCENARIO_NAMES = [
   'inset-glass-footer',
   'narrow-glass-capsule',
   'bounced-glass-footer',
+  'large-title-buttons',
 ] as const;
 export type ScenarioName = typeof SCENARIO_NAMES[number];
 /** Nested scrolling, which the engine does not reconstruct yet (docs/ARCHITECTURE.md §九): a scroll box that moves
@@ -1504,7 +1505,8 @@ export function buildScenario(name: ScenarioName | string): Scenario {
         settings: { analysisSize: 480 },
       };
     }
-    case 'large-title-collapse': {
+    case 'large-title-collapse':
+    case 'large-title-buttons': {
       // An iOS large-title navigation bar (new_ip_1): in the first frames of the scroll the large title rides up with the
       // content and is clipped away while the small centred title fades in, and the bar loses 44 px, the content under it
       // gaining those rows; from then on the bar stays
@@ -1512,6 +1514,7 @@ export function buildScenario(name: ScenarioName | string): Scenario {
       // static band from frame 0, and the rows it gives up become page rows. Ideal: the status bar and the collapsed
       // bar are fixed canvases, the page is one canvas.
       const PW = 390, PH = 844, TOP = 44, TALL = 96, SHORT = 52, COLLAPSE = 8, n = 140;
+      const buttons = name === 'large-title-buttons';
       const world = makeWorld(PW, 4400, 261, 'cards');
       const progress = (i: number) => Math.min(1, i / COLLAPSE), barHeight = (i: number) => Math.round(TALL - (TALL - SHORT) * progress(i));
       const scroll: number[] = [];
@@ -1538,12 +1541,16 @@ export function buildScenario(name: ScenarioName | string): Scenario {
         settled: n - 1,
         draw: (frame, index) => {
           const t = progress(index), h = barHeight(index), band = new World(PW, h, paper);
-          // The buttons stay put from the first frame (new_ip_1: "Edit" on a glass capsule at the left, a filter icon
-          // on a glass circle at the right); only the title changes while the bar collapses.
-          band.fill({ x: 12, y: 8, width: 60, height: 36 }, [232, 232, 236]);
-          band.textLine(22, 16, 40, 2613, [10, 132, 255], 1.1);
-          band.fill({ x: PW - 48, y: 8, width: 36, height: 36 }, [232, 232, 236]);
-          lineIcon(band, { x: PW - 40, y: 16, width: 20, height: 20 }, 2614, ink);
+          if (buttons) {
+            // The buttons stay put from the first frame (new_ip_1: "Edit" on a glass capsule at the left, a filter
+            // icon on a glass circle at the right); only the title changes while the bar collapses.
+            band.fill({ x: 12, y: 8, width: 60, height: 36 }, [232, 232, 236]);
+            band.textLine(22, 16, 40, 2613, [10, 132, 255], 1.1);
+            band.fill({ x: PW - 48, y: 8, width: 36, height: 36 }, [232, 232, 236]);
+            lineIcon(band, { x: PW - 40, y: 16, width: 20, height: 20 }, 2614, ink);
+          } else {
+            band.fill({ x: 12, y: 14, width: 14, height: 22 }, [10, 132, 255]);
+          }
           if (t > 0) band.textLine(150, 16, 90, 2611, mix(paper, ink, t));
           // The large title rides up with the content until the shrinking bar clips it away.
           if (t < 1) band.textLine(16, TALL - 44 - (scroll[index] - scroll[0]), 210, 2612, ink, 2.2);
@@ -1554,33 +1561,46 @@ export function buildScenario(name: ScenarioName | string): Scenario {
       };
       return {
         name,
-        description: 'iOS 大标题导航栏：开始滚动的几帧里大标题缩成小标题、栏变矮，之后一直钉在屏幕上。',
+        description: buttons
+          ? 'iOS 大标题导航栏，左右各一个从第一帧起就不动的按钮：开始滚动的几帧里大标题缩成小标题、栏变矮，之后一直钉在屏幕上。'
+          : 'iOS 大标题导航栏：开始滚动的几帧里大标题缩成小标题、栏变矮，之后一直钉在屏幕上。',
         width: PW,
         height: PH,
         background: [251, 250, 246],
         layers: [layer],
         overlays: [fixedBand('status', { x: 0, y: 0, width: PW, height: TOP }, 262, [20, 20, 24]), header],
         frames: frames(n),
-        // Measured on c8377d7, with the bar's buttons standing still from frame 0 as on new_ip_1: the status bar is the
-        // change test's top band (0–48) and the collapsed bar a region of its own (48–96), fixed because its cells
-        // hardly move (`regions/construct.rs`, activity under 8 % of the page's), so the print starts under the bar.
-        // On new_ip_1 the bar moved enough to stay a moving region until the stationary-region rule froze it; this
-        // opaque bar does not (nor with the page showing through it at up to 50 %, tried), so the scenario guards the
-        // split of a still bar from the page, not that rule. Before the buttons the bar had no standing-still
-        // structure, was learned as part of the page region and its frames landed on the print (invented 35,490,
-        // mismatched 1,214, provisional 510). Still a limitation: the rows the bar gives up while it
-        // collapses (96–140, frames 0–7) belong to the page region for the whole run, so the tall bar's lower part and
-        // the large title riding up through it reach the page canvas: invented 16,770, mismatched 2,592. The collapse
-        // epoch (`epochs.rs::band_collapse`, toolbar-collapse) does not apply: it stretches a full-width top band and
-        // needs 8 frames before the split, and here the bar is a frozen region and shrinks over the first 8 frames.
-        // Ratchets are those +5 %. Ideal: all 0.
-        expect: expect({
-          fragments: { body: 0 },
-          limitation: true,
-          maxInvented: 17600,
-          maxMismatched: 2720,
-          diagnostics: { present: [], absent: ['UNPLACED_FRAGMENT', 'PROCESSING_ERROR', 'NONFINITE_POSE'] },
-        }),
+        expect: buttons
+          // Measured on c8377d7: the status bar is the change test's top band (0–48) and the collapsed bar a region of
+          // its own (48–96), fixed because its cells hardly move (`regions/construct.rs`, activity under 8 % of the
+          // page's), so the print starts under the bar. On new_ip_1 the bar moved enough to stay a moving region until
+          // the stationary-region rule froze it; this opaque bar does not (nor with the page showing through it at up
+          // to 50 %, tried), so the scenario guards the split of a still bar from the page, not that rule. Still a
+          // limitation: the rows the bar gives up while it collapses (96–140, frames 0–7) belong to the page region for
+          // the whole run, so the tall bar's lower part and the large title riding up through it reach the page canvas:
+          // invented 16,770, mismatched 2,592. The collapse epoch (`epochs.rs::band_collapse`, toolbar-collapse) does
+          // not apply: it stretches a full-width top band and needs 8 frames before the split, and here the bar is a
+          // frozen region and shrinks over the first 8 frames. Ratchets are those +5 %. Ideal: all 0.
+          ? expect({
+            fragments: { body: 0 },
+            limitation: true,
+            maxInvented: 17600,
+            maxMismatched: 2720,
+            diagnostics: { present: [], absent: ['UNPLACED_FRAGMENT', 'PROCESSING_ERROR', 'NONFINITE_POSE'] },
+          })
+          // Without the buttons the bar has no standing-still structure. Measured on main (c65e33e): the collapsing bar
+          // is learned as part of the page region (fixed region only the 48 px status bar), so the bar's frames land on
+          // top of the print: invented 35,490, mismatched 1,214, provisional 610; ratchets are those +5 %. Ideal: all 0,
+          // and the status bar plus the collapsed bar fixed. The button variant is a scenario of its own so that these
+          // ratchets keep guarding this case.
+          : expect({
+            fragments: { body: -1 },
+            limitation: true,
+            maxInvented: 37300,
+            maxMismatched: 1280,
+            maxProvisional: 650,
+            diagnostics: { present: [], absent: ['PROCESSING_ERROR', 'NONFINITE_POSE'] },
+          }),
       };
     }
     case 'header-lag-collapse': {
