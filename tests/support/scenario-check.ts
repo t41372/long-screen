@@ -9,7 +9,7 @@ import type { Settings } from '../../src/types.ts';
  *  ('fixture', not in SCENARIO_NAMES). registerShard() below derives each shard from this single list, so it and
  *  scripts/fingerprint-scenarios.ts always traverse exactly the same set in the same order. */
 export const SCENARIO_CATALOGUE: readonly string[] = [...SCENARIO_NAMES, 'fixture'];
-import type { FragmentReport } from '../../src/synthetic/verify.ts';
+import { type FragmentReport, type TruthReport, verifyTruth } from '../../src/synthetic/verify.ts';
 import { type RunResult, runScenario, verifyCanvasAccounting, verifyFixed, verifyFramedChrome, verifyLayer } from './run.ts';
 export interface ScenarioReport {
   name: string;
@@ -39,12 +39,44 @@ export interface ScenarioReport {
       fragments: number;
       covered: number;
       fragmentReports: FragmentReport[];
+      /** `verifyTruth`: the main canvas against the scenario alone, not the engine's atlas. */
+      truth: TruthReport;
     }
   >;
   fixed: Record<string, { mismatched: number; conflicts: number; covered: number; learned?: false }>;
   codes: string[];
   memory: RunResult['memory'];
 }
+/** What `verifyTruth` finds beyond a scenario's `maxMissing`/`maxInvented` today, per layer: ratchets, measured on
+ *  2026-11-30 (test-results/quality-1127/r3/r11/), that only move down. `verifyLayer` takes its expected pixels from the
+ *  engine's atlas, so a region drawn smaller than the page loses nothing to it; these pixels are page a frame showed
+ *  outside every overlay that the main canvas does not hold (missing), or canvas pixels no frame showed there
+ *  (invented).
+ *  - The page's last 96 rows, seen only in the strip below or around a floating glass bar, which the bar's band owns
+ *    (test-results/quality-1127/BAND-OWNERSHIP.md): the five glass-footer scenarios.
+ *  - Page the canvas holds where an overlay sat in every frame, which `verifyLayer` reports as contamination:
+ *    chrome-everything (a 52 × 32 block), phone and thumb-beside-* (a 4–6 px column at the scrollbar).
+ *  - Not explained yet, follow-ups: a 20 px column at an edge the whole page down, which the learner gives to a fixed
+ *    strip (toolbar-collapse at the left edge, glass-tab-bar at both, panes at each pane's inner edge); map-pan-chips and
+ *    map-sheet-corners (areas of the map); header-lag-collapse (44 rows above the page); phone and thumb-beside-margin
+ *    (a corner near the bottom right). */
+export const TRUTH_RATCHETS: Record<string, Record<string, { missing?: number; invented?: number }>> = {
+  'panes': { left: { missing: 13600 }, right: { missing: 15560 } },
+  'phone': { body: { missing: 7153, invented: 538 } },
+  'toolbar-collapse': { body: { missing: 35040 } },
+  'chrome-everything': { body: { invented: 1664 } },
+  'glass-tab-bar': { body: { missing: 135952 } },
+  'map-pan-chips': { body: { missing: 120887 } },
+  'header-lag-collapse': { body: { invented: 17160 } },
+  'thumb-beside-page': { body: { invented: 264 } },
+  'thumb-beside-margin': { body: { missing: 8188, invented: 132 } },
+  'map-sheet-corners': { body: { missing: 15788 } },
+  'springy-glass-thread': { answer: { missing: 25332 } },
+  'inset-glass-footer': { answer: { missing: 30912 } },
+  'narrow-glass-capsule': { answer: { missing: 34304 } },
+  'bounced-glass-footer': { answer: { missing: 30912 } },
+  'settled-glass-thread': { answer: { missing: 36864 } },
+};
 /** Runs a named scenario through the real engine and asserts its ground-truth invariants. */
 export async function checkScenario(name: string, settings: Partial<Settings> = {}): Promise<ScenarioReport> {
   const scenario = buildScenario(name), result = await runScenario(scenario, { ...scenario.settings, ...settings });
@@ -165,6 +197,15 @@ async function checkResult(name: string, scenario: Scenario, result: RunResult):
   };
   for (const layer of scenario.layers) {
     const v = await verifyLayer(result, layer), expectedFragments = e.fragments[layer.id];
+    const truth = await verifyTruth(result, layer), ratchet = TRUTH_RATCHETS[name]?.[layer.id] ?? {};
+    assert(
+      truth.missing <= (ratchet.missing ?? e.maxMissing ?? 0),
+      `${name}/${layer.id}: ${truth.missing} pixels of page a frame showed are missing from the canvas (verifyTruth)`,
+    );
+    assert(
+      truth.invented <= (ratchet.invented ?? e.maxInvented ?? 0),
+      `${name}/${layer.id}: ${truth.invented} canvas pixels no frame showed there (verifyTruth)`,
+    );
     report.layers[layer.id] = {
       maxError: v.maxError,
       missing: v.missing,
@@ -184,6 +225,7 @@ async function checkResult(name: string, scenario: Scenario, result: RunResult):
       fragments: v.fragments.length,
       covered: v.covered,
       fragmentReports: v.fragmentReports,
+      truth,
     };
     if (e.bounds) {
       assertEquals(v.mainCanvas.bounds, e.bounds, `${name}/${layer.id}: main canvas bounds`);
