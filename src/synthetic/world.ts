@@ -286,6 +286,9 @@ export interface Scenario {
 export interface Expectations {
   /** Native-width rows of the framed print that must equal one independently rendered source observation exactly. */
   framedBands?: { edge: 'top' | 'bottom'; height: number; frame: number }[];
+  /** A whole observed page ending, its expected print height and an ink colour to count over the entire print;
+   *  `maxWrong` pixels of the page may differ from the frame (a ratchet: only moves down). */
+  framedEnding?: { frame: number; pageTop: number; height: number; marker: RGB; maxWrong?: number };
   /** Expected number of unplaced fragments per layer id (0 = one continuous canvas). */
   fragments: Record<string, number>;
   diagnostics: { present: string[]; absent: string[] };
