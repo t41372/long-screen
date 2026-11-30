@@ -300,13 +300,28 @@ export function glassBar(
           src[o] = data[i], src[o + 1] = data[i + 1], src[o + 2] = data[i + 2];
         }
       }
-      const tmp = new Float32Array(pw * ph * 3), k = 2 * RADIUS + 1;
+      // Both passes keep a running sum along the line instead of adding the whole window at each pixel; no sum rounds
+      // (whole numbers across; down, every value is a multiple of 2^-27 below 256), so the result is the same.
+      const tmp = new Float32Array(pw * ph * 3), down = new Float64Array(rect.width * rect.height * 3), k = 2 * RADIUS + 1;
       for (let y = 0; y < ph; y++) {
-        for (let x = RADIUS; x < pw - RADIUS; x++) {
-          for (let c = 0; c < 3; c++) {
-            let s = 0;
-            for (let d = -RADIUS; d <= RADIUS; d++) s += src[(y * pw + x + d) * 3 + c];
+        for (let c = 0; c < 3; c++) {
+          const at = (x: number) => src[(y * pw + x) * 3 + c];
+          let s = 0;
+          for (let d = 0; d < k; d++) s += at(d);
+          for (let x = RADIUS; x < pw - RADIUS; x++) {
+            if (x > RADIUS) s += at(x + RADIUS) - at(x - RADIUS - 1);
             tmp[(y * pw + x) * 3 + c] = s / k;
+          }
+        }
+      }
+      for (let x = 0; x < rect.width; x++) {
+        for (let c = 0; c < 3; c++) {
+          const at = (y: number) => tmp[(y * pw + x + RADIUS) * 3 + c];
+          let s = 0;
+          for (let d = 0; d < k; d++) s += at(d);
+          for (let y = 0; y < rect.height; y++) {
+            if (y) s += at(y + k - 1) - at(y - 1);
+            down[(y * rect.width + x) * 3 + c] = s;
           }
         }
       }
@@ -318,9 +333,7 @@ export function glassBar(
             continue;
           }
           for (let c = 0; c < 3; c++) {
-            let s = 0;
-            for (let d = 0; d < k; d++) s += tmp[((y + d) * pw + x + RADIUS) * 3 + c];
-            frame.data[o + c] = Math.round(tint[c] * (1 - show[y]) + (s / k) * show[y]);
+            frame.data[o + c] = Math.round(tint[c] * (1 - show[y]) + (down[(y * rect.width + x) * 3 + c] / k) * show[y]);
           }
         }
       }
