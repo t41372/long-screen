@@ -534,6 +534,126 @@ async function verifyCanvas(
     pixelChecked: true,
   };
 }
+/** [`verifyTruth`]'s counts for one layer's main canvas. */
+export interface TruthReport {
+  /** Canvas positions some frame placed on the main canvas showed in the layer's true viewport. */
+  expected: number;
+  covered: number;
+  /** Expected but not covered. */
+  missing: number;
+  /** Of `missing`, pixels at an edge of the page (a world colour that differs from a 4-neighbour's): text, lines,
+   *  borders, not the inside of a flat margin. */
+  missingContent: number;
+  /** Covered where no frame placed on the canvas showed the layer. */
+  invented: number;
+  /** Covered and expected, with a value that is none of the world's versions of that pixel. */
+  wrongValue: number;
+}
+/** Counts a layer's main canvas against the scenario alone, not the engine's atlas: the expected pixels are the
+ *  layer's page as some frame placed on the canvas showed it on screen, in its true viewport (`viewportAt`) and outside
+ *  every overlay drawn over it then (a bar, a sheet, a pointer, a bubble), less the pixels a later layer draws over,
+ *  the background past the page's edge (`pageEdges`), and, for a nested layer, pixels equal to what its parent shows
+ *  under it. `verifyLayer` takes the expected pixels from the atlas, so a region the engine drew too
+ *  small (a page margin given to a bar) is not missing there; it is here. The extent is the canvas and every expected
+ *  position, not the canvas alone. Placement comes from the truth anchored at the canvas's first placed frame.
+ *  Checked against the engine only for layers without nested layers: for a parent and its nested layers the count has
+ *  not been compared with anything yet (nested-scroll-box's body shows 35,200 invented, pane-majority's left 301,728),
+ *  and those may be the count's own limits rather than the engine's. */
+export async function verifyTruth(
+  result: VerifiableRun,
+  layer: Layer,
+  /** Receives the canvas positions counted as missing, invented and wrong, for a report to locate them. */
+  sink?: { missing: [number, number][]; invented: [number, number][]; wrong?: [number, number][] },
+): Promise<TruthReport> {
+  const { scenario, store } = result, region = matchRegion(result, layer), mainId = `${region.id}-part-0`;
+  const canvas = result.canvases.find((c) => c.id === mainId);
+  if (!canvas) throw new Error(`Main canvas ${mainId} missing.`);
+  const placed: { frame: number; x: number; y: number }[] = [];
+  for (const o of result.observations) {
+    const d = o.decisions.find((x) => x.placement.layer === region.id);
+    if (!d || d.placement.skip || d.canvasId !== mainId) continue;
+    placed.push({ frame: o.frame, x: d.placement.x, y: d.placement.y });
+  }
+  placed.sort((a, b) => a.frame - b.frame);
+  if (!placed.length) throw new Error(`No frame of ${layer.id} is placed on ${mainId}.`);
+  const t0 = layerTranslation(layer, placed[0].frame);
+  const origin = { x: t0.x - placed[0].x, y: t0.y - placed[0].y };
+  const at = (frame: number) => {
+    const t = layerTranslation(layer, frame);
+    return { x: t.x - origin.x, y: t.y - origin.y };
+  };
+  let x0 = Math.floor(canvas.bounds.x), y0 = Math.floor(canvas.bounds.y);
+  let x1 = Math.ceil(canvas.bounds.x + canvas.bounds.width), y1 = Math.ceil(canvas.bounds.y + canvas.bounds.height);
+  for (const p of placed) {
+    const v = viewportAt(layer, p.frame), o = at(p.frame);
+    x0 = Math.min(x0, v.x + o.x), y0 = Math.min(y0, v.y + o.y);
+    x1 = Math.max(x1, v.x + v.width + o.x), y1 = Math.max(y1, v.y + v.height + o.y);
+  }
+  const bw = x1 - x0, bh = y1 - y0, expected = new Uint8Array(bw * bh), covered = new Uint8Array(bw * bh);
+  const world = layer.world;
+  for (const p of placed) {
+    const v = viewportAt(layer, p.frame), path = layer.path[p.frame], o = at(p.frame), data = world.at(p.frame);
+    const under = layer.parent ? parentUnder(scenario, layer, p.frame) : undefined;
+    const overlays = renderFrame(scenario, p.frame).overlayRects;
+    for (let y = v.y; y < v.y + v.height; y++) {
+      for (let x = v.x; x < v.x + v.width; x++) {
+        if (coveredByLater(scenario, layer, p.frame, x, y)) continue;
+        if (overlays.some((r) => x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height)) continue;
+        const wx = x - v.x + path.x, wy = y - v.y + path.y;
+        const inWorld = wx >= 0 && wy >= 0 && wx < world.width && wy < world.height;
+        if (layer.pageEdges && !inWorld) continue;
+        if (under && inWorld) {
+          const c = world.rgb(data, wx, wy);
+          if (under(x, y) === ((c[0] << 16) | (c[1] << 8) | c[2])) continue;
+        }
+        expected[(y + o.y - y0) * bw + (x + o.x - x0)] = 1;
+      }
+    }
+  }
+  const size = result.tileSize;
+  let coveredCount = 0, invented = 0, wrongValue = 0;
+  for await (const { value: t } of iterate<TileIndex>(store, `tile-index/${canvas.id}/0/`)) {
+    const stored = (await store.get<StoredTile>(`tile/${canvas.id}/0/${t.x}_${t.y}`))!;
+    const pixels = await pngTileCodec.decode(stored.blob, size);
+    for (let i = 0; i < size * size; i++) {
+      if (!(stored.coverage[i >> 3] & (1 << (i & 7)))) continue;
+      coveredCount++;
+      const cx = t.x * size + (i % size), cy = t.y * size + Math.floor(i / size), ex = cx - x0, ey = cy - y0;
+      const inside = ex >= 0 && ey >= 0 && ex < bw && ey < bh;
+      if (!inside || !expected[ey * bw + ex]) {
+        invented++;
+        sink?.invented.push([cx, cy]);
+        continue;
+      }
+      covered[ey * bw + ex] = 1;
+      const wx = cx + origin.x - layer.viewport.x, wy = cy + origin.y - layer.viewport.y;
+      if (wx >= 0 && wy >= 0 && wx < world.width && wy < world.height) {
+        const ok = world.versions(wx, wy).some((c) => c[0] === pixels[i * 4] && c[1] === pixels[i * 4 + 1] && c[2] === pixels[i * 4 + 2]);
+        if (!ok) wrongValue++, sink?.wrong?.push([cx, cy]);
+      }
+    }
+  }
+  let expectedCount = 0, missing = 0, missingContent = 0;
+  const flat = (wx: number, wy: number) => {
+    const c = world.rgb(world.data, wx, wy);
+    return [[1, 0], [-1, 0], [0, 1], [0, -1]].every(([dx, dy]) => {
+      const nx = wx + dx, ny = wy + dy;
+      if (nx < 0 || ny < 0 || nx >= world.width || ny >= world.height) return true;
+      const n = world.rgb(world.data, nx, ny);
+      return n[0] === c[0] && n[1] === c[1] && n[2] === c[2];
+    });
+  };
+  for (let i = 0; i < expected.length; i++) {
+    if (!expected[i]) continue;
+    expectedCount++;
+    if (covered[i]) continue;
+    missing++;
+    sink?.missing.push([(i % bw) + x0, Math.floor(i / bw) + y0]);
+    const wx = (i % bw) + x0 + origin.x - layer.viewport.x, wy = Math.floor(i / bw) + y0 + origin.y - layer.viewport.y;
+    if (wx >= 0 && wy >= 0 && wx < world.width && wy < world.height && !flat(wx, wy)) missingContent++;
+  }
+  return { expected: expectedCount, covered: coveredCount, missing, missingContent, invented, wrongValue };
+}
 export async function verifyLayer(result: VerifiableRun, layer: Layer, options: { tolerance?: number } = {}): Promise<LayerReport> {
   const { atlas, scenario } = result, region = matchRegion(result, layer), code = atlas.code(region), tolerance = options.tolerance ?? 0;
   const mainId = `${region.id}-part-0`, mainCanvas = result.canvases.find((c) => c.id === mainId);

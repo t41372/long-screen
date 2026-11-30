@@ -384,15 +384,14 @@ function blit(target: RGBA, x: number, y: number, source: Uint8ClampedArray, sw:
     target.data.set(source.subarray((sy * sw + sr.x + x0) * 4, (sy * sw + sr.x + x1) * 4), (ty * target.width + x + x0) * 4);
   }
 }
+/** Fills `r` (integer coordinates, clipped to `target`) with `c`, opaque. One row is built once and copied into each row
+ *  of the rect: a loop over every pixel of every fill ran billions of times per scenario shard, past what the
+ *  coverage counters hold (they wrapped, and the fill read as never run). */
 export function fillRGBA(target: RGBA, r: Rect, c: RGB): void {
-  for (let y = Math.max(0, r.y); y < Math.min(target.height, r.y + r.height); y++) {
-    for (let x = Math.max(0, r.x); x < Math.min(target.width, r.x + r.width); x++) {
-      const i = (y * target.width + x) * 4;
-      target.data[i] = c[0];
-      target.data[i + 1] = c[1];
-      target.data[i + 2] = c[2];
-      target.data[i + 3] = 255;
-    }
+  const x0 = Math.max(0, r.x), row = new Uint8ClampedArray(Math.max(0, Math.min(target.width, r.x + r.width) - x0) * 4);
+  for (let i = 0; i < row.length; i += 4) row.set([c[0], c[1], c[2], 255], i);
+  for (let y = Math.max(0, r.y); row.length && y < Math.min(target.height, r.y + r.height); y++) {
+    target.data.set(row, (y * target.width + x0) * 4);
   }
 }
 /** Renders one frame with lossless crops, patches, zoom resampling, world dynamics and screen overlays. */

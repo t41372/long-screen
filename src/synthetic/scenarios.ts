@@ -430,13 +430,28 @@ export function glassBar(
           src[o] = data[i], src[o + 1] = data[i + 1], src[o + 2] = data[i + 2];
         }
       }
-      const tmp = new Float32Array(pw * ph * 3), k = 2 * RADIUS + 1;
+      // Both passes keep a running sum along the line instead of adding the whole window at each pixel; no sum rounds
+      // (whole numbers across; down, every value is a multiple of 2^-27 below 256), so the result is the same.
+      const tmp = new Float32Array(pw * ph * 3), down = new Float64Array(rect.width * rect.height * 3), k = 2 * RADIUS + 1;
       for (let y = 0; y < ph; y++) {
-        for (let x = RADIUS; x < pw - RADIUS; x++) {
-          for (let c = 0; c < 3; c++) {
-            let s = 0;
-            for (let d = -RADIUS; d <= RADIUS; d++) s += src[(y * pw + x + d) * 3 + c];
+        for (let c = 0; c < 3; c++) {
+          const at = (x: number) => src[(y * pw + x) * 3 + c];
+          let s = 0;
+          for (let d = 0; d < k; d++) s += at(d);
+          for (let x = RADIUS; x < pw - RADIUS; x++) {
+            if (x > RADIUS) s += at(x + RADIUS) - at(x - RADIUS - 1);
             tmp[(y * pw + x) * 3 + c] = s / k;
+          }
+        }
+      }
+      for (let x = 0; x < rect.width; x++) {
+        for (let c = 0; c < 3; c++) {
+          const at = (y: number) => tmp[(y * pw + x + RADIUS) * 3 + c];
+          let s = 0;
+          for (let d = 0; d < k; d++) s += at(d);
+          for (let y = 0; y < rect.height; y++) {
+            if (y) s += at(y + k - 1) - at(y - 1);
+            down[(y * rect.width + x) * 3 + c] = s;
           }
         }
       }
@@ -448,9 +463,7 @@ export function glassBar(
             continue;
           }
           for (let c = 0; c < 3; c++) {
-            let s = 0;
-            for (let d = 0; d < k; d++) s += tmp[((y + d) * pw + x + RADIUS) * 3 + c];
-            frame.data[o + c] = Math.round(tint[c] * (1 - show[y]) + (s / k) * show[y]);
+            frame.data[o + c] = Math.round(tint[c] * (1 - show[y]) + (down[(y * rect.width + x) * 3 + c] / k) * show[y]);
           }
         }
       }
@@ -586,11 +599,18 @@ export const SCENARIO_NAMES = [
 ] as const;
 export type ScenarioName = typeof SCENARIO_NAMES[number];
 /** Nested scrolling, which the engine does not reconstruct yet (docs/ARCHITECTURE.md §九): a scroll box that moves
- *  with its page, a narrow pane scrolling beside a wide still one inside a panning layout (own_a), and a pane that
- *  scrolls in only a few frames (the stationary-region rule's known limitation, §十). Not in the catalogue: their
+ *  with its page, a narrow pane scrolling beside a wide still one inside a panning layout (own_a), a pane that
+ *  scrolls in only a few frames (the stationary-region rule's known limitation, §十), and a carousel that skips ahead,
+ *  which is found as a container and given up (new_ip_8). Not in the catalogue: their
  *  layers share one engine region, which the per-layer pixel checks cannot express. `tests/unit/nested-scroll.test.ts`
  *  measures them and guards what they show today. */
-export const NESTED_SCENARIO_NAMES = ['nested-scroll-box', 'pane-majority', 'pane-majority-revisit', 'pane-rare-scroll'] as const;
+export const NESTED_SCENARIO_NAMES = [
+  'nested-scroll-box',
+  'pane-majority',
+  'pane-majority-revisit',
+  'pane-rare-scroll',
+  'carousel-jumps',
+] as const;
 /** Deterministic recordings with exact ground truth. Each one isolates a behaviour named in the requirements. */
 export function buildScenario(name: ScenarioName | string): Scenario {
   const W = 640, H = 448, HEADER = 48, bodyViewport = { x: 0, y: HEADER, width: W, height: H - HEADER };
@@ -780,7 +800,8 @@ export function buildScenario(name: ScenarioName | string): Scenario {
         }),
       };
     }
-    case 'nested-scroll-box': {
+    case 'nested-scroll-box':
+    case 'carousel-jumps': {
       // A scroll box inside an article (13% of the body viewport): it moves with the page, and while the page stands
       // still for 30 frames only the box scrolls. The box's screen rectangle is the page's rectangle for it moved by
       // the page path and clipped to the body viewport, so its pose is the page's translation plus its own scroll.
@@ -791,7 +812,11 @@ export function buildScenario(name: ScenarioName | string): Scenario {
       const pagePath: Point[] = [], viewports: Rect[] = [], boxPath: Point[] = [];
       const bottom = bodyViewport.y + bodyViewport.height;
       for (let i = 0; i < 90; i++) {
-        const p = { x: 0, y: i < 35 ? i * 20 : i < 65 ? 700 : 700 + (i - 65) * 16 }, scroll = i < 35 ? 0 : i < 65 ? (i - 35) * 20 : 600;
+        // carousel-jumps: the box scrolls by itself for 15 frames, skips 400 rows ahead (more than three times what it
+        // shows) and scrolls on, so its own run is two pieces.
+        const jumps = name === 'carousel-jumps';
+        const p = { x: 0, y: i < 35 ? i * 20 : i < 65 ? 700 : 700 + (i - 65) * 16 },
+          scroll = i < 35 ? 0 : jumps ? (i < 50 ? (i - 35) * 20 : i < 65 ? 700 + (i - 50) * 20 : 980) : i < 65 ? (i - 35) * 20 : 600;
         const top = bodyViewport.y + box.y - p.y,
           y0 = Math.max(bodyViewport.y, Math.min(bottom, top)),
           y1 = Math.max(y0, Math.min(bottom, top + box.height));
@@ -801,7 +826,9 @@ export function buildScenario(name: ScenarioName | string): Scenario {
       }
       return {
         name,
-        description: '长文里的内嵌滚动框跟着页面走；页面停住时只有它自己滚。',
+        description: name === 'carousel-jumps'
+          ? '长文里的轮播跟着页面走；页面停住时它自己滚一段，一下跳出很远，再接着滚。'
+          : '长文里的内嵌滚动框跟着页面走；页面停住时只有它自己滚。',
         width: W,
         height: H,
         background: [251, 250, 246],
@@ -1039,7 +1066,7 @@ export function buildScenario(name: ScenarioName | string): Scenario {
       const world = makeWorld(900, 2800, 131, 'list');
       const path = linearPath([{ x: 0, y: 0 }, { x: 0, y: 1500 }, { x: 0, y: 1200 }, { x: 0, y: 2300 }], [100, 20, 44]);
       // maxInvented/maxMismatched ratchet the ambiguous best-guess reconstruction: today's measured invented 563,200 /
-      // mismatched 73,026 (test-results/scenarios-c.json), +~5%.
+      // mismatched 73,026 (its row in the shard reports, test-results/scenarios-{a..d}.json), +~5%.
       return {
         name,
         description:

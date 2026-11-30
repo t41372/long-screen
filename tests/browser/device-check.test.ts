@@ -1,4 +1,5 @@
 import { assert, assertEquals } from '@std/assert';
+import { pageSections as en } from '../../src/i18n/en/page.ts';
 import { harness } from './support.ts';
 // The device check page end to end, as a user runs it on a phone or Mac: environment, raw transfer costs, the GPU
 // analysis kernel against the core on frame-sized images, and the full pipeline on a real recording with the
@@ -8,13 +9,15 @@ Deno.test({
   sanitizeOps: false,
   sanitizeResources: false,
   fn: async () => {
-    const h = await harness({ webgpu: true });
+    // The page is read in English: the harness opens pages in zh-CN unless told otherwise, and the title it waits
+    // for is the catalogue's, so a change of wording there cannot leave this test waiting for the old one.
+    const h = await harness({ webgpu: true, locale: 'en-US' });
     try {
       // 320×240 is below the default analysis size; 160 makes the analysis factor 2 so the GPU kernel runs.
       await h.page.goto(h.base + '/device-check.html?analysisSize=160');
       await h.page.locator('#recording').setInputFiles(new URL('../fixtures/scroll.mp4', import.meta.url).pathname);
       await h.page.click('#run');
-      await h.page.waitForFunction(() => document.title === 'Device check — done', undefined, { timeout: 240000 });
+      await h.page.waitForFunction((title) => document.title === title, en.deviceCheck.doneTitle, { timeout: 240000 });
       const report = JSON.parse(await h.page.locator('#report').textContent() || '{}');
       assertEquals(report.error, undefined, report.error);
       assert(report.environment.adapter, 'no WebGPU adapter');
