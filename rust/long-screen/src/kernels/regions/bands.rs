@@ -15,6 +15,12 @@ pub struct Bands {
     pub right: i64,
     pub exact_left: Option<f64>,
     pub exact_right: Option<f64>,
+    /// Whether the change test itself found the top / bottom band (not the row votes).
+    pub by_change: (bool, bool),
+    /// The analysis row past which `extend_past_bar_edges` found a bar's real edge, on the top / bottom side: the
+    /// band's native edge is then the steepest step of the native row change near it (`crops::steepest_edge`). The
+    /// band itself (the analysis cells each region takes) stays where the change test put it.
+    pub bar_edge: (Option<i64>, Option<i64>),
 }
 
 /// Mean of the middle rows of the reference frame, sampled every 3rd row, per analysis column (`middleMean` in
@@ -112,6 +118,13 @@ pub(super) const STATIONARY_VOTE_RATIO: f64 = 1.5;
 /// Share of a row's sampled pixels (every 4th column) that must vote for standing still per informative frame,
 /// so a row with almost no structure cannot pass on a handful of votes.
 pub(super) const STATIONARY_VOTE_SHARE: f64 = 0.03;
+/// How far a row's ratio may fall under `STATIONARY_VOTE_RATIO` inside a band found by the votes when a row over it
+/// follows within `FIXED_ROW_GAP` (`vote_walk`). A glass bar's rows near its edge stand still only 1.5 to 2 times as
+/// often as they follow the page (new_ip_3's home indicator: 1.48 to 2.03, the 1.48 after four more frames had their
+/// motion measured), while the page showing through under a floating panel stays further down (own_f: 1.16 to 1.32
+/// under ChatGPT's input box, whose fade is page content; crossing those rows made the box a band reaching up over
+/// the page text and a floating button above it).
+pub(super) const STATIONARY_GAP_RATIO: f64 = 1.4;
 
 /// Share of a row's sampled pixels at which standing still must win, per informative frame, on at least one row
 /// of a band found by the votes. Bars hold icons and text: the densest row of each such band on the recordings is
@@ -312,6 +325,39 @@ fn last_row_of_fixed_objects(
     None
 }
 
+/// The vote walk from a screen edge: from row `start`, `step` rows at a time while `within` holds, over rows `still`
+/// takes and, once one row was taken, gaps of at most `gap_rows` rows it does not but `near` does, each followed by
+/// one it takes. Returns the first row past the band on the top side (`step` 1) and the last row before it on the
+/// bottom side (`step` −1): the band ends at the last row taken.
+fn vote_walk(
+    start: i64,
+    step: i64,
+    within: impl Fn(i64) -> bool,
+    still: &impl Fn(i64) -> bool,
+    near: &impl Fn(i64) -> bool,
+    gap_rows: i64,
+) -> i64 {
+    let (mut y, mut end) = (start, start);
+    while within(y) {
+        if still(y) {
+            y += step;
+            end = y;
+            continue;
+        }
+        if end == start {
+            break;
+        }
+        match (1..=gap_rows)
+            .take_while(|&k| near(y + (k - 1) * step))
+            .find(|&k| within(y + k * step) && still(y + k * step))
+        {
+            Some(k) => y += k * step,
+            None => break,
+        }
+    }
+    end
+}
+
 /// The row-vote test above.
 fn stationary_by_votes(
     fixed: &[f64],
@@ -320,13 +366,14 @@ fn stationary_by_votes(
     width: i64,
     height: i64,
     informative_frames: f64,
+    ratio: f64,
 ) -> bool {
     if height < 5 || width < 5 {
         return false;
     }
     let f = vote_share(fixed, y, width, height, informative_frames);
     let m = vote_share(moving, y, width, height, informative_frames);
-    f >= STATIONARY_VOTE_SHARE && f >= STATIONARY_VOTE_RATIO * m
+    f >= STATIONARY_VOTE_SHARE && f >= ratio * m
 }
 
 /// Votes per informative frame over the row's sampled pixels. `Learner::add` samples rows 2..height-2 only, so the
@@ -365,6 +412,7 @@ pub fn detect_bands(
     factor: f64,
 ) -> Bands {
     let (mut top, mut bottom) = (0i64, height);
+    let mut by_change = (false, false);
     if informative_frames >= 2.0 {
         while (top as f64) < height as f64 * 0.45
             && stat_at(row_change, top) / informative_frames < 0.9
@@ -382,6 +430,7 @@ pub fn detect_bands(
         if height - bottom < 6 || bottom as f64 <= height as f64 * 0.55 {
             bottom = height;
         }
+        by_change = (top > 0, bottom < height);
         // Translucent chrome (iOS 26 glass bars, frosted headers) shows the scrolling page through itself, so
         // none of its rows passes the change test and that side gets no band at all. Only on such a side, a row
         // also counts as stationary when its fixed icons and text are evident: at its sampled pixels standing
@@ -393,12 +442,46 @@ pub fn detect_bands(
         if let Some((fixed, moving)) = row_votes {
             let still = |y: i64| {
                 stat_at(row_change, y) / informative_frames < 0.9
-                    || stationary_by_votes(fixed, moving, y, width, height, informative_frames)
+                    || stationary_by_votes(
+                        fixed,
+                        moving,
+                        y,
+                        width,
+                        height,
+                        informative_frames,
+                        STATIONARY_VOTE_RATIO,
+                    )
             };
+            // A bar's rows over the glass stand still only about 1.5 to 2 times as often as they follow the page
+            // near its edges, so the walk crosses a gap of at most `FIXED_ROW_GAP` native px of rows just under the
+            // ratio (`STATIONARY_GAP_RATIO`), or of rows that still hold a fixed object (`FIXED_ROW_SAMPLES`), when a
+            // row that stands still follows it; the band still ends at the last row that stands still. An object
+            // narrower than the row leaves the page showing through on both sides, which dilutes the row's ratio but
+            // not the object's own pixels: pub_6's rows through the bottom of the Dynamic Island read 1.08 to 1.42
+            // with 25 fixed samples each, and the band cut the island in two. The page under own_f's input box (1.16
+            // to 1.32) holds none.
+            let near = |y: i64| {
+                stationary_by_votes(
+                    fixed,
+                    moving,
+                    y,
+                    width,
+                    height,
+                    informative_frames,
+                    STATIONARY_GAP_RATIO,
+                ) || fixed_pixels(pixel_votes, y, width, height, informative_frames)
+                    >= FIXED_ROW_SAMPLES
+            };
+            let gap_rows = js_ceil(FIXED_ROW_GAP / factor) as i64;
             if top == 0 {
-                while (top as f64) < height as f64 * 0.45 && still(top) {
-                    top += 1;
-                }
+                top = vote_walk(
+                    0,
+                    1,
+                    |y| (y as f64) < height as f64 * 0.45,
+                    &still,
+                    &near,
+                    gap_rows,
+                );
                 if top < 6
                     || top as f64 >= height as f64 * 0.45
                     || !holds_structure(fixed, 0, top, width, height, informative_frames)
@@ -418,9 +501,14 @@ pub fn detect_bands(
                 }
             }
             if bottom == height {
-                while bottom as f64 > height as f64 * 0.55 && still(bottom - 1) {
-                    bottom -= 1;
-                }
+                bottom = vote_walk(
+                    height - 1,
+                    -1,
+                    |y| (y + 1) as f64 > height as f64 * 0.55,
+                    &still,
+                    &near,
+                    gap_rows,
+                ) + 1;
                 if height - bottom < 6
                     || bottom as f64 <= height as f64 * 0.55
                     || !holds_structure(fixed, bottom, height, width, height, informative_frames)
@@ -605,6 +693,73 @@ pub fn detect_bands(
         right,
         exact_left,
         exact_right,
+        by_change,
+        bar_edge: (None, None),
+    }
+}
+
+/// Share of a row's sampled pixels that must belong to fixed objects (`fixed_pixels`) for a row past the edge of a band
+/// the change test found to belong to the bar. A bar standing over the page holds nearly every pixel of its own rows:
+/// the rounded top rows of Google Maps' place sheet (new_ip_6, new_ip_7) 0.94–1.0; a fade over the page holds about
+/// half (pub_2: 0.57). Page rows beside an opaque bar reach it too, because the motion lands on the bar while the page
+/// there is blank (new_ip_4, new_ip_8: 0.94–1.0); their middle changes as the page does.
+const BAR_EDGE_FIXED_SHARE: f64 = 0.9;
+
+/// Finds the real edge of a bar whose first rows the change test left out of its band because their mean change
+/// reached 0.9: a bar with rounded corners shows the page through them (new_ip_6: 28 native px of Google Maps' place
+/// sheet, whose white edge then stayed in the moving layer and was burnt into the map along every pan). A row past
+/// the band belongs to the bar when nearly all its sampled pixels belong to fixed objects (`BAR_EDGE_FIXED_SHARE`) and
+/// each of its native rows passes the change test's own threshold on the middle half of the row (`middle`,
+/// `Learner::native_row_middle`), which the corners and the page beyond them cannot reach. A header that slides or
+/// changes over the page changes across the whole row, so it stays out (`header-lag-collapse`); so do the page rows
+/// beside a bar, a fade, and an analysis row that still holds some of the page's native rows. A walk that runs up to
+/// the band cap (45 % / 55 %) has found no bar edge. Only the native edge moves (`bar_edge`, read by
+/// `crops::steepest_edge`): there the whole-row change falls from the page's to the corners' sliver in one native
+/// row (24.3 to 7.2 at 2418 on new_ip_6), while every row of the sliver stays above 0.9. The band (which analysis
+/// cells each region takes) stays.
+#[allow(clippy::too_many_arguments)]
+pub fn extend_past_bar_edges(
+    bands: &mut Bands,
+    width: i64,
+    height: i64,
+    informative_frames: f64,
+    pixel_votes: (&[f64], &[f64]),
+    middle: &[f64],
+    native_frames: f64,
+    factor: f64,
+) {
+    if informative_frames < 2.0 || native_frames == 0.0 || width < 5 || height < 5 {
+        return;
+    }
+    let native_height = middle.len() as i64;
+    let native_range = |from: i64, to: i64| {
+        let a = ((from as f64 * factor) as i64).clamp(0, native_height);
+        let b = ((to as f64 * factor) as i64).clamp(0, native_height);
+        a..b
+    };
+    let samples = ((width - 4 + 3) / 4) as f64;
+    let joins = |y: i64| {
+        fixed_pixels(pixel_votes, y, width, height, informative_frames) as f64
+            >= BAR_EDGE_FIXED_SHARE * samples
+            && native_range(y, y + 1).all(|n| middle[n as usize] / native_frames < 0.9)
+    };
+    if bands.by_change.0 {
+        let mut y = bands.top;
+        while (y as f64) < height as f64 * 0.45 && joins(y) {
+            y += 1;
+        }
+        if y > bands.top && (y as f64) < height as f64 * 0.45 {
+            bands.bar_edge.0 = Some(y);
+        }
+    }
+    if bands.by_change.1 {
+        let mut y = bands.bottom - 1;
+        while y as f64 > height as f64 * 0.55 && joins(y) {
+            y -= 1;
+        }
+        if y + 1 < bands.bottom && y as f64 > height as f64 * 0.55 {
+            bands.bar_edge.1 = Some(y + 1);
+        }
     }
 }
 
