@@ -75,6 +75,39 @@ fn a_drag_held_past_the_top_is_not_the_edge() {
     assert_eq!(edges.overshoot(0, -40), [40, 0, 0, 0]);
 }
 
+// Failure case for rule 5: a pull-to-refresh held past the top for longer than the page then rests at it (40 frames
+// against 4) withdrew the top edge, and the held frames' overscroll band reached the print (review f2: 25,600 invented
+// pixels). The stops are inside the drag the page then springs back from, to the edge, so they are the finger's.
+#[test]
+fn a_drag_held_past_the_top_for_long_keeps_the_edge() {
+    let ys = cat(&[
+        &[600, 450, 300, 170, 70, 10, 0, -12, -22, -30, -36],
+        &rest(-40, 40),
+        &[-27, -17, -10, -6, -3, -1],
+        &rest(0, 4),
+        &[40, 120, 260],
+    ]);
+    let edges = page_edges(&along_y(&ys), W, H);
+    assert_eq!(edges.top, Some(0));
+}
+
+// The price of the held-drag case above: an ordinary pan that pauses at the far end of what the recording saw and then
+// eases back in spring-sized steps to rest has the same motion, so it is read as an edge too (before, rule 5 withdrew
+// it: 20 stops past against 3 at it). The pixel check (`background_lines`) still keeps page content past it; only a
+// band of one colour there, a blank margin, is lost.
+#[test]
+fn a_pause_at_the_far_end_then_easing_back_reads_as_a_held_drag() {
+    let ys = cat(&[
+        &[0, 100, 220, 340, 450, 540, 600, 630, 640],
+        &rest(640, 20),
+        &[636, 633, 631, 630],
+        &rest(630, 3),
+        &[600, 520, 400],
+    ]);
+    let edges = page_edges(&along_y(&ys), W, H);
+    assert_eq!(edges.bottom, Some(630));
+}
+
 #[test]
 fn leaving_before_the_spring_settles_keeps_the_edge_where_the_page_rested() {
     let xs = cat(&[

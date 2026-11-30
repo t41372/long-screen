@@ -93,7 +93,10 @@ const HEAVY_REST: u32 = 8;
 ///    [`background_lines`]; the page stood still 9 frames at the true top and 13 at the true right side and never at
 ///    the turns. Real springs settle with the page still moving sideways too (test_1 at 18–120 px a frame, test_4
 ///    at 12–18), so the other axis's motion cannot tell them apart; what the real ones never do is stand still past
-///    the edge for longer than at it.
+///    the edge for longer than at it. Stops inside a run past the edge that then springs back to it and settles do not
+///    count: that is a finger holding the drag, however long (a held pull-to-refresh, 40 frames past against 4 at it).
+///    An ordinary pan that pauses at its far end and eases back in spring-sized steps moves the same way and is read as
+///    an edge too; [`background_lines`] keeps page content past it, so only a blank margin of one colour is lost.
 pub fn page_edges(track: &[Pose], width: i64, height: i64) -> Edges {
     let along = |f: &dyn Fn(&Pose) -> i64| -> Vec<(u32, i64)> {
         track.iter().map(|p| (p.frame, f(p))).collect()
@@ -104,9 +107,20 @@ pub fn page_edges(track: &[Pose], width: i64, height: i64) -> Edges {
         .filter(|w| joined(w[0].frame, w[1].frame) && (w[0].x, w[0].y) == (w[1].x, w[1].y))
         .map(|w| &w[1])
         .collect();
-    let stops = |f: &dyn Fn(&Pose) -> i64| -> Vec<i64> { still.iter().map(|p| f(p)).collect() };
     let side = |u: &dyn Fn(&Pose) -> i64, extent: i64| {
-        edge(&along(u), extent).filter(|&e| !stays_past(&stops(u), e))
+        let seq = along(u);
+        let e = edge(&seq, extent)?;
+        let held: Vec<(u32, u32)> = returns(&seq, extent)
+            .into_iter()
+            .filter(|r| r.settled && (r.end - e).abs() <= NEAR)
+            .map(|r| r.past)
+            .collect();
+        let stops: Vec<i64> = still
+            .iter()
+            .filter(|p| !held.iter().any(|&(a, b)| (a..=b).contains(&p.frame)))
+            .map(|p| u(p))
+            .collect();
+        (!stays_past(&stops, e)).then_some(e)
     };
     Edges {
         top: side(&|p| -p.y, height).map(|e| -e),
@@ -177,10 +191,11 @@ fn stays_past(stops: &[i64], edge: i64) -> bool {
     past >= at + HEAVY_REST
 }
 
-/// One return: where it ended and whether the page stayed there.
+/// One return: where it ended, whether the page stayed there, and the frames it ran past that value.
 struct Return {
     end: i64,
     settled: bool,
+    past: (u32, u32),
 }
 
 /// Whether frames `a` and `b` (in order) are consecutive enough to be one motion.
@@ -241,6 +256,7 @@ fn returns(seq: &[(u32, i64)], extent: i64) -> Vec<Return> {
         out.push(Return {
             end: u,
             settled: stays(i + 1) && stays(i + 2),
+            past: (seq[j + 1].0, seq[i - 1].0),
         });
     }
     out
