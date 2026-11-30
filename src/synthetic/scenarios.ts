@@ -918,7 +918,7 @@ export function buildScenario(name: ScenarioName | string): Scenario {
       const world = makeWorld(900, 2800, 131, 'list');
       const path = linearPath([{ x: 0, y: 0 }, { x: 0, y: 1500 }, { x: 0, y: 1200 }, { x: 0, y: 2300 }], [100, 20, 44]);
       // maxInvented/maxMismatched ratchet the ambiguous best-guess reconstruction: today's measured invented 563,200 /
-      // mismatched 73,026 (test-results/scenarios-c.json), +~5%.
+      // mismatched 73,026 (its row in the shard reports, test-results/scenarios-{a..d}.json), +~5%.
       return {
         name,
         description:
