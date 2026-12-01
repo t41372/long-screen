@@ -40,6 +40,12 @@ fn decisions_of(row: &Obj) -> Vec<ObservedDecision> {
                 y: num("y"),
                 skip: p.is_some_and(|p| p.bool("skip")),
                 skipped: d.bool("skipped"),
+                deformed: d.bool("deformed"),
+                last_rest: d
+                    .get("lastRest")
+                    .map(Js::num)
+                    .filter(|n| *n >= 0.0)
+                    .map(|n| n as u32),
                 occlusions: p
                     .and_then(|p| p.get("occlusions"))
                     .and_then(Js::as_arr)

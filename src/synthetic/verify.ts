@@ -559,13 +559,10 @@ export interface TruthReport {
  *  Checked against the engine only for layers without nested layers: for a parent and its nested layers the count has
  *  not been compared with anything yet (nested-scroll-box's body shows 35,200 invented, pane-majority's left 301,728),
  *  and those may be the count's own limits rather than the engine's. */
-export async function verifyTruth(
-  result: VerifiableRun,
-  layer: Layer,
-  /** Receives the canvas positions counted as missing, invented and wrong, for a report to locate them. */
-  sink?: { missing: [number, number][]; invented: [number, number][]; wrong?: [number, number][] },
-): Promise<TruthReport> {
-  const { scenario, store } = result, region = matchRegion(result, layer), mainId = `${region.id}-part-0`;
+/** A layer's main canvas, the frames placed on it in frame order, and the offset from canvas to truth coordinates that
+ *  anchors the truth at the first of them. */
+function mainPlacements(result: VerifiableRun, layer: Layer) {
+  const region = matchRegion(result, layer), mainId = `${region.id}-part-0`;
   const canvas = result.canvases.find((c) => c.id === mainId);
   if (!canvas) throw new Error(`Main canvas ${mainId} missing.`);
   const placed: { frame: number; x: number; y: number }[] = [];
@@ -577,7 +574,15 @@ export async function verifyTruth(
   placed.sort((a, b) => a.frame - b.frame);
   if (!placed.length) throw new Error(`No frame of ${layer.id} is placed on ${mainId}.`);
   const t0 = layerTranslation(layer, placed[0].frame);
-  const origin = { x: t0.x - placed[0].x, y: t0.y - placed[0].y };
+  return { canvas, placed, origin: { x: t0.x - placed[0].x, y: t0.y - placed[0].y } };
+}
+export async function verifyTruth(
+  result: VerifiableRun,
+  layer: Layer,
+  /** Receives the canvas positions counted as missing, invented and wrong, for a report to locate them. */
+  sink?: { missing: [number, number][]; invented: [number, number][]; wrong?: [number, number][] },
+): Promise<TruthReport> {
+  const { scenario, store } = result, { canvas, placed, origin } = mainPlacements(result, layer);
   const at = (frame: number) => {
     const t = layerTranslation(layer, frame);
     return { x: t.x - origin.x, y: t.y - origin.y };
@@ -653,6 +658,92 @@ export async function verifyTruth(
     if (wx >= 0 && wy >= 0 && wx < world.width && wy < world.height && !flat(wx, wy)) missingContent++;
   }
   return { expected: expectedCount, covered: coveredCount, missing, missingContent, invented, wrongValue };
+}
+/** [`verifyCells`]'s counts for one layer's main canvas. */
+export interface CellReport {
+  /** Cells some frame placed on the main canvas showed whole: every row of the cell, in order and on consecutive screen
+   *  rows of the true viewport, clear of every overlay. */
+  cells: number;
+  /** Of them, cells the canvas shows pixel for pixel at one vertical offset within `CELL_SEARCH` rows of where the
+   *  truth anchored at the canvas's first placed frame puts them. */
+  intact: number;
+  /** The largest offset among intact cells. */
+  maxShift: number;
+  /** Covered pixels that are neither the scenario's background nor inside an intact cell's copy: the pieces a torn,
+   *  doubled or mixed cell leaves on the canvas. */
+  stray: number;
+  /** The cells (indices into `layer.cells`) a frame showed whole but the canvas does not show intact. */
+  broken: number[];
+}
+/** Rows a cell may sit away from its place in the truth: a page that springs is placed by its frames, whose cells
+ *  disagree by tens of rows while it moves, so a cell seen only then has no single true position, only a true shape. */
+export const CELL_SEARCH = 64;
+/** Checks a layer that declares `cells` (a page whose rigid pieces move apart while it scrolls) by shape, not position:
+ *  each cell a frame showed whole must appear on the main canvas whole and pixel for pixel, a few rows from its place at
+ *  most, and every other covered pixel must be the background. */
+export async function verifyCells(result: VerifiableRun, layer: Layer): Promise<CellReport> {
+  const cells = layer.cells ?? [], { scenario, store } = result, { canvas, placed, origin } = mainPlacements(result, layer);
+  const seen = new Set<number>();
+  for (const p of placed) {
+    const v = viewportAt(layer, p.frame), path = layer.path[p.frame], overlays = renderFrame(scenario, p.frame).overlayRects;
+    const source = (row: number) => path.y + row + (layer.rowOffset ? layer.rowOffset(row, p.frame) : 0);
+    cells.forEach((c, i) => {
+      if (seen.has(i) || c.x - path.x < 0 || c.x + c.width - path.x > v.width) return;
+      let first = -1;
+      for (let row = 0; row < v.height && first < 0; row++) if (source(row) === c.y) first = row;
+      const rows = Array.from({ length: c.height }, (_, k) => first + k);
+      if (first < 0 || first + c.height > v.height || rows.some((r, k) => source(r) !== c.y + k)) return;
+      const screen = { x: c.x - path.x + v.x, y: first + v.y, width: c.width, height: c.height };
+      const hidden = overlays.some((r) =>
+        r.x < screen.x + screen.width && screen.x < r.x + r.width && r.y < screen.y + screen.height && screen.y < r.y + r.height
+      );
+      if (!hidden) seen.add(i);
+    });
+  }
+  const x0 = Math.floor(canvas.bounds.x), y0 = Math.floor(canvas.bounds.y);
+  const bw = Math.ceil(canvas.bounds.x + canvas.bounds.width) - x0, bh = Math.ceil(canvas.bounds.y + canvas.bounds.height) - y0;
+  const rgb = new Uint32Array(bw * bh), covered = new Uint8Array(bw * bh), size = result.tileSize;
+  for await (const { value: t } of iterate<TileIndex>(store, `tile-index/${canvas.id}/0/`)) {
+    const stored = (await store.get<StoredTile>(`tile/${canvas.id}/0/${t.x}_${t.y}`))!;
+    const pixels = await pngTileCodec.decode(stored.blob, size);
+    for (let i = 0; i < size * size; i++) {
+      if (!(stored.coverage[i >> 3] & (1 << (i & 7)))) continue;
+      const cx = t.x * size + (i % size) - x0, cy = t.y * size + Math.floor(i / size) - y0;
+      if (cx < 0 || cy < 0 || cx >= bw || cy >= bh) continue;
+      covered[cy * bw + cx] = 1;
+      rgb[cy * bw + cx] = (pixels[i * 4] << 16) | (pixels[i * 4 + 1] << 8) | pixels[i * 4 + 2];
+    }
+  }
+  const world = layer.world, explained = new Uint8Array(bw * bh), broken: number[] = [];
+  let intact = 0, maxShift = 0;
+  for (const i of [...seen].sort((a, b) => a - b)) {
+    const c = cells[i], cx0 = c.x - origin.x + layer.viewport.x - x0, cy0 = c.y - origin.y + layer.viewport.y - y0;
+    const matches = (k: number) => {
+      if (cx0 < 0 || cx0 + c.width > bw || cy0 + k < 0 || cy0 + k + c.height > bh) return false;
+      for (let y = 0; y < c.height; y++) {
+        for (let x = 0; x < c.width; x++) {
+          const j = (cy0 + k + y) * bw + cx0 + x, w = world.rgb(world.data, c.x + x, c.y + y);
+          if (!covered[j] || rgb[j] !== ((w[0] << 16) | (w[1] << 8) | w[2])) return false;
+        }
+      }
+      return true;
+    };
+    let shift: number | undefined;
+    for (let d = 0; d <= CELL_SEARCH && shift === undefined; d++) {
+      if (matches(d)) shift = d;
+      else if (d && matches(-d)) shift = -d;
+    }
+    if (shift === undefined) {
+      broken.push(i);
+      continue;
+    }
+    intact++, maxShift = Math.max(maxShift, Math.abs(shift));
+    for (let y = 0; y < c.height; y++) explained.fill(1, (cy0 + shift + y) * bw + cx0, (cy0 + shift + y) * bw + cx0 + c.width);
+  }
+  const bg = (scenario.background[0] << 16) | (scenario.background[1] << 8) | scenario.background[2];
+  let stray = 0;
+  for (let j = 0; j < rgb.length; j++) if (covered[j] && !explained[j] && rgb[j] !== bg) stray++;
+  return { cells: seen.size, intact, maxShift, stray, broken };
 }
 export async function verifyLayer(result: VerifiableRun, layer: Layer, options: { tolerance?: number } = {}): Promise<LayerReport> {
   const { atlas, scenario } = result, region = matchRegion(result, layer), code = atlas.code(region), tolerance = options.tolerance ?? 0;

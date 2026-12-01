@@ -44,6 +44,7 @@ use crate::kernels::consistency::{
 };
 use crate::kernels::fixed_history::FixedHistory;
 use crate::kernels::geometry::{js_round, Rect};
+use crate::kernels::lag::{self, Springs, Strip};
 use crate::kernels::raster::fixed_update;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -170,6 +171,21 @@ pub struct RenderDecision {
     pub skipped: bool,
     /// Written as `reusedExactObservation: true` when set, absent otherwise.
     pub reused_exact_observation: bool,
+    /// The region's rows were out of their places when this frame was placed: they moved apart on some step before it
+    /// and have not stood still since (`kernels::lag::Springs`; docs/ARCHITECTURE.md §七 "弹簧滞后"). Written as
+    /// `deformed: true` when set, absent otherwise.
+    pub deformed: bool,
+    /// On a deformed decision: the last frame before the rows left their places that showed them at rest
+    /// (`kernels::lag::Springs::last_rest`), if the layer had one. Written as `lastRest: <frame>` when set.
+    pub last_rest: Option<u32>,
+}
+
+/// What [`RenderSession::lag_step`] found of a moving placement's step from the previous frame.
+enum Lag {
+    /// The poses' step and the strips measured at it.
+    Measured((i64, i64), Vec<Strip>),
+    /// The poses moved while the rows were out of their places: nothing to measure.
+    Moved,
 }
 
 /// The `observation/<frame>` row.
@@ -461,6 +477,10 @@ struct Paint {
     /// Lines left out past the page's edges ([`crate::kernels::overscroll::SIDES`] order), once measured.
     overscroll: Option<[u16; 4]>,
     begun: bool,
+    /// For a moving region, once its step is measured: whether its rows are out of their places, and since when
+    /// ([`RenderDecision::last_rest`]).
+    deformed: bool,
+    last_rest: Option<u32>,
 }
 
 struct FrameJob {
@@ -507,6 +527,8 @@ pub struct RenderSession {
     finish: Option<FinishJob>,
     last: Option<(u32, f64)>,
     previous: HashMap<String, Resolved>,
+    /// Per moving region: whether its rows are out of their places.
+    springs: HashMap<String, Springs>,
     votes: VotingWindow,
     metas: HashMap<String, CanvasMeta>,
     missing_meta: Option<String>,
@@ -549,6 +571,7 @@ impl RenderSession {
             finish: None,
             last: None,
             previous: HashMap::new(),
+            springs: HashMap::new(),
             votes: VotingWindow::default(),
             metas: HashMap::new(),
             missing_meta: None,
@@ -1190,6 +1213,8 @@ impl RenderSession {
                             masked: false,
                             overscroll: None,
                             begun: false,
+                            deformed: false,
+                            last_rest: None,
                         });
                         continue;
                     }
@@ -1212,6 +1237,12 @@ impl RenderSession {
                     let placement = placed(&raw, &p, overscroll::strips(region, left_out));
                     let mut d = decision(p.canvas, placement, Some((0.0, 0.0, 0.0)));
                     d.reused_exact_observation = true;
+                    if moving {
+                        let springs = self.springs.entry(raw.layer.clone()).or_default();
+                        springs.rest(index);
+                        d.deformed = springs.deformed;
+                        d.last_rest = springs.deformed.then_some(springs.last_rest).flatten();
+                    }
                     job.decisions.push(d);
                     job.placement += 1;
                 }
@@ -1318,6 +1349,16 @@ impl RenderSession {
             }
         }
         if moving && !paint.masked {
+            let before = self.springs.get(&raw.layer).copied().unwrap_or_default();
+            let measured = self.lag_step(raw, paint, current, io.labels, region_at, &before);
+            let springs = self.springs.entry(raw.layer.clone()).or_default();
+            match measured {
+                Some(Lag::Measured(step, strips)) => springs.observe(index, step, &strips),
+                Some(Lag::Moved) => springs.moved(),
+                None => {}
+            }
+            paint.deformed = springs.deformed;
+            paint.last_rest = springs.deformed.then_some(springs.last_rest).flatten();
             let neighbours = paint.neighbours.as_ref().unwrap();
             let region = &self.regions[region_at];
             let own = vote(job.votes[0].as_deref(), &region.id)?;
@@ -1443,12 +1484,57 @@ impl RenderSession {
         if moving {
             job.latest = Some(canvas.clone());
         }
-        job.decisions.push(decision(
+        let mut d = decision(
             canvas,
             placed(raw, &paint.p, strips),
             Some((s.added as f64, s.conflicts as f64, s.uncertain as f64)),
-        ));
+        );
+        d.deformed = paint.deformed;
+        d.last_rest = paint.last_rest;
+        job.decisions.push(d);
         Ok(None)
+    }
+
+    /// A moving placement's step from the previous frame, when that frame placed the region on the same canvas, with its
+    /// strips measured against that frame as far as the region's `springs` need ([`Springs::needs`]).
+    fn lag_step(
+        &self,
+        raw: &PlanPlacement,
+        paint: &Paint,
+        current: usize,
+        labels: &[u8],
+        region_at: usize,
+        springs: &Springs,
+    ) -> Option<Lag> {
+        let n = paint.neighbours.as_ref()?[0]
+            .as_ref()
+            .filter(|n| n.resolved.canvas == paint.p.canvas)?;
+        let step = (
+            js_round(paint.p.x) as i64 - js_round(n.resolved.x) as i64,
+            js_round(paint.p.y) as i64 - js_round(n.resolved.y) as i64,
+        );
+        let Some(measure) = springs.needs(step) else {
+            return Some(Lag::Moved);
+        };
+        let region = &self.regions[region_at];
+        let strips = lag::strips(
+            &lag::Pair {
+                previous: &self.ring.slots[n.slot?].pixels,
+                current: &self.ring.slots[current].pixels,
+                width: self.width,
+                height: self.height,
+                labels,
+                code: region.code,
+                region: region.rect,
+                previous_occlusions: &n.occlusions,
+                current_occlusions: raw.occlusions.as_deref().unwrap_or(&[]),
+                step,
+                noise: self.noise,
+                skip: springs.failed,
+            },
+            measure,
+        );
+        Some(Lag::Measured(step, strips))
     }
 
     /// The lines a moving-region placement leaves out past its canvas's page edges (none for other regions),
@@ -1672,6 +1758,8 @@ fn decision(
         uncertain_pixels: uncertain,
         skipped: pixels.is_none(),
         reused_exact_observation: false,
+        deformed: false,
+        last_rest: None,
     }
 }
 

@@ -459,6 +459,12 @@ impl Pass {
                             if d.reused_exact_observation {
                                 row.set("reusedExactObservation", true);
                             }
+                            if d.deformed {
+                                row.set("deformed", true);
+                            }
+                            if let Some(frame) = d.last_rest {
+                                row.set("lastRest", frame);
+                            }
                             Js::Obj(row)
                         })
                         .collect();

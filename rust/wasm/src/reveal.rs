@@ -163,7 +163,8 @@ pub extern "C" fn ls_reveal_observation(handle: u32, input: u32, len: u32) -> i3
             let canvas = c.str()?.to_string();
             let layer = c.str()?.to_string();
             let (x, y) = (c.f64()?, c.f64()?);
-            let (skip, skipped) = (c.bool()?, c.bool()?);
+            let (skip, skipped, deformed) = (c.bool()?, c.bool()?, c.bool()?);
+            let last_rest = u32::try_from(c.i32()?).ok();
             let mut occlusions = Vec::new();
             for _ in 0..c.u32()? {
                 occlusions.push(read_rect(&mut c)?);
@@ -176,6 +177,8 @@ pub extern "C" fn ls_reveal_observation(handle: u32, input: u32, len: u32) -> i3
                 skip,
                 skipped,
                 occlusions,
+                deformed,
+                last_rest,
             });
         }
         Some((frame, decisions))

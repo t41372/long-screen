@@ -38,6 +38,7 @@ pub mod features;
 pub mod fixed_history;
 pub mod framing;
 pub mod geometry;
+pub mod lag;
 pub mod layers;
 pub mod motion;
 pub mod overscroll;

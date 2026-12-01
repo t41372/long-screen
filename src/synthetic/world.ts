@@ -229,6 +229,9 @@ export interface Layer {
   zoom?: number[];
   /** Vertical sampling offset of a displayed row during a non-rigid scroll, relative to the true path. */
   rowOffset?: (row: number, frame: number) => number;
+  /** The page's rigid pieces when it does not scroll rigidly (a chat's bubbles, `rowOffset`), in world pixels: each must
+   *  appear whole and once on the canvas, near where the truth puts it (`verifyCells`). */
+  cells?: Rect[];
   /** World-space rectangles redrawn every frame (animation, playing video, live counters). */
   dynamics?: {
     rect: Rect;
@@ -349,6 +352,11 @@ export interface Expectations {
   /** Ratchet on `torn` (pixels of an `atomic` dynamic stitched from more than one moment), main canvas and every
    *  fragment. Defaults to 0. */
   maxTorn?: number;
+  /** Ratchets on `verifyCells` for a layer that declares `cells`: cells a frame showed whole that are not on the canvas
+   *  pixel for pixel at one offset (torn, doubled or mixed), and covered pixels that are neither the background nor part
+   *  of a whole cell (the pieces such cells leave). Both default to 0. */
+  maxBrokenCells?: number;
+  maxStray?: number;
   /** Ratchet on the temporal conflicts a fixed overlay's canvas reports where the band itself shows moving content (the
    *  page seen through a sheet's rounded corners). Defaults to 0: a static band reports none. */
   maxFixedConflicts?: number;

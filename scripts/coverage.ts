@@ -139,10 +139,10 @@ const FLOORS: [RegExp, number][] = [
   [/^pipeline\/context\.ts$/, 92],
   [/^pipeline\/engine\.ts$/, 84],
   [/^pipeline\/presentation\.ts$/, 87],
-  [/^pipeline\/render\.ts$/, 92],
+  [/^pipeline\/render\.ts$/, 94],
   [/^pipeline\/scan\.ts$/, 92],
   [/^pipeline\/solve\/diagnostics\.ts$/, 96],
-  [/^pipeline\/solve\/solve\.ts$/, 87],
+  [/^pipeline\/solve\/solve\.ts$/, 88],
   [/^storage\/db\.ts$/, 52],
   [/^storage\/diagnostics\.ts$/, 100],
   [/^storage\/projects\.ts$/, 100],
@@ -247,6 +247,7 @@ const FLOORS: [RegExp, number][] = [
   [/^i18n\/zh-Hant\/ui\.ts$/, 100],
   [/^media\/hevc\.ts$/, 100],
   [/^synthetic\/springy-thread\.ts$/, 100],
+  [/^synthetic\/spring-thread\.ts$/, 100],
 ];
 await Deno.remove(dir, { recursive: true }).catch(() => {});
 const test = await new Deno.Command(Deno.execPath(), {

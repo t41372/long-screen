@@ -73,6 +73,10 @@ pub struct ObservedDecision {
     pub skip: bool,
     pub skipped: bool,
     pub occlusions: Vec<Rect>,
+    /// The region's rows were out of their places (`deformed` on the decision): see [`Decision::deformed`].
+    pub deformed: bool,
+    /// `lastRest` on the decision: see [`Decision::last_rest`].
+    pub last_rest: Option<u32>,
 }
 
 /// What a [`Step::NeedMemory`] is for: every canvas and layer with the decoded frames, or the write pass's per-pixel
@@ -512,6 +516,11 @@ impl RevealSession {
                     x: js_round(d.x) as i64,
                     y: js_round(d.y) as i64,
                     occlusions,
+                    deformed: d.deformed,
+                    last_rest: d.last_rest,
+                    at_rest: false,
+                    reference: false,
+                    sprung: false,
                 },
                 d.skipped,
             ));
@@ -975,6 +984,7 @@ impl RevealSession {
         }
         if let Some(run) = self.run.as_mut() {
             run.page_edges(&plans);
+            run.rest_canvases(&mut plans);
         }
         self.plans = plans;
     }

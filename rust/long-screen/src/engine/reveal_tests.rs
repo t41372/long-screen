@@ -43,6 +43,8 @@ fn decision(canvas: &str, layer: &str, x: f64, y: f64) -> ObservedDecision {
         y,
         skip: false,
         skipped: false,
+        deformed: false,
+        last_rest: None,
         occlusions: Vec::new(),
     }
 }
@@ -281,6 +283,8 @@ fn observations_keep_only_the_decisions_the_stage_covers() {
     let mut s = session(6);
     let blind = |x: f64, y: f64, skip: bool| ObservedDecision {
         skipped: true,
+        deformed: false,
+        last_rest: None,
         skip,
         ..decision("world", "page", x, y)
     };
@@ -329,6 +333,8 @@ fn a_blind_frame_of_a_layer_that_moved_does_not_vote() {
             2,
             vec![ObservedDecision {
                 skipped: true,
+                deformed: false,
+                last_rest: None,
                 skip: true,
                 ..decision("world", "page", 0.0, 16.0)
             }],

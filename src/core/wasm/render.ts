@@ -70,6 +70,10 @@ export interface RenderDecision {
   uncertainPixels: number;
   skipped?: boolean;
   reusedExactObservation?: boolean;
+  /** The region's rows were out of their places (a chat springing behind the finger): `kernels::lag::Springs`. */
+  deformed?: boolean;
+  /** On a deformed decision: the last frame before the rows left their places that showed them at rest. */
+  lastRest?: number;
 }
 export interface RenderObservation {
   frame: number;
@@ -159,6 +163,9 @@ function readDecision(r: ByteReader): RenderDecision {
   };
   if (r.bool()) d.skipped = true;
   if (r.bool()) d.reusedExactObservation = true;
+  if (r.bool()) d.deformed = true;
+  const lastRest = r.i32();
+  if (lastRest >= 0) d.lastRest = lastRest;
   return d;
 }
 
