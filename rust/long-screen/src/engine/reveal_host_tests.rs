@@ -9,6 +9,7 @@ use crate::engine::reveal::{
 };
 use crate::engine::tiles::{StoredTile, Tile, TileCache, TileKey};
 use crate::kernels::geometry::Rect;
+use crate::kernels::lag::Piece;
 use std::collections::BTreeMap;
 
 const SIZE: usize = 32;
@@ -170,6 +171,7 @@ fn a_native_host_reveals_the_page_under_a_floating_button() {
                         skipped: false,
                         deformed: false,
                         last_rest: None,
+                        pieces: Vec::new(),
                         occlusions: Vec::new(),
                     };
                     session.observation(k as u32, &[d]).unwrap();
@@ -360,6 +362,7 @@ fn a_page_seen_before_it_springs_keeps_that_view() {
                         skipped: false,
                         deformed,
                         last_rest: deformed.then_some(2),
+                        pieces: Vec::new(),
                         occlusions: Vec::new(),
                     };
                     session.observation(k as u32, &[d]).unwrap();
@@ -412,4 +415,173 @@ fn a_page_seen_before_it_springs_keeps_that_view() {
         wrong.len(),
         wrong.first()
     );
+}
+
+/// The rows of [`rows_seen_only_while_the_page_springs_stay_where_their_pieces_put_them`] below which a springing frame
+/// shows the page [`TRAIL`] rows behind its pose.
+const LOWER: usize = 80;
+const TRAIL: usize = 6;
+
+/// Frame `k` of that test: its pose, and whether its rows are out of their places.
+fn trailing(k: usize) -> (usize, bool) {
+    match k {
+        0..=3 => (0, false),
+        _ => (16 * (k - 3), true),
+    }
+}
+
+// im_1130_b canvas row ~2200: past what the opening rest showed, only frames whose rows trailed show the page, and the
+// render puts their trailing rows back where the rest showed them (`kernels::lag::bubbles`). Failure cases: the reveal
+// rewriting those blocks from the frames at their poses, as if their rows were in place; a piece's view written at the
+// decision's pose; the rows outside the piece written at the piece's.
+#[test]
+fn rows_seen_only_while_the_page_springs_stay_where_their_pieces_put_them() {
+    const PAGE: usize = 256;
+    let frames: Vec<Vec<u8>> = (0..10)
+        .map(|k| {
+            let (pose, deformed) = trailing(k);
+            let mut rgba = Vec::with_capacity(W * H * 4);
+            for sy in 0..H {
+                for sx in 0..W {
+                    let trail = if deformed && sy >= LOWER { TRAIL } else { 0 };
+                    rgba.extend_from_slice(&page(sx, sy + pose - trail));
+                }
+            }
+            rgba
+        })
+        .collect();
+    // The render painted the page where the pieces put it.
+    let mut store = Store::default();
+    for ty in 0..PAGE / SIZE {
+        for tx in 0..W / SIZE {
+            let mut pixels = vec![0u8; SIZE * SIZE * 4];
+            for ly in 0..SIZE {
+                for lx in 0..SIZE {
+                    let p = (ly * SIZE + lx) * 4;
+                    pixels[p..p + 4].copy_from_slice(&page(tx * SIZE + lx, ty * SIZE + ly));
+                }
+            }
+            store.tiles.insert(
+                TileKey::new("world", 0, tx as i32, ty as i32).path(),
+                StoredTile {
+                    pixels,
+                    coverage: Some(vec![0xff; SIZE * SIZE / 8]),
+                    ..StoredTile::default()
+                },
+            );
+        }
+    }
+    let decisions: Vec<ObservedDecision> = (0..frames.len())
+        .map(|k| {
+            let (pose, deformed) = trailing(k);
+            ObservedDecision {
+                canvas: "world".into(),
+                layer: "page".into(),
+                x: 0.0,
+                y: pose as f64,
+                skip: false,
+                skipped: false,
+                deformed,
+                last_rest: deformed.then_some(3),
+                pieces: if deformed {
+                    vec![Piece {
+                        top: LOWER as i64,
+                        rows: (H - LOWER) as i64,
+                        dy: -(TRAIL as i32),
+                    }]
+                } else {
+                    Vec::new()
+                },
+                occlusions: Vec::new(),
+            }
+        })
+        .collect();
+    drive(&frames, &decisions, PAGE, &mut store);
+    // Rows 176–250 show only in the trailing rows of frames 7–9.
+    let wrong: Vec<(usize, usize)> = (176..240)
+        .flat_map(|y| (48..112).map(move |x| (x, y)))
+        .filter(|&(x, y)| store.pixel(x, y) != page(x, y))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "{} pixels differ, first {:?}",
+        wrong.len(),
+        wrong.first()
+    );
+}
+
+/// Runs a reveal session of one layer over the whole `W × H` frame and one canvas `page` rows tall over `frames` and
+/// their `decisions` (one per frame), with every tile in `store`, and saves what it rewrote back into `store`.
+fn drive(frames: &[Vec<u8>], decisions: &[ObservedDecision], page: usize, store: &mut Store) {
+    let full = |w: usize, h: usize| Rect {
+        x: 0.0,
+        y: 0.0,
+        width: w as f64,
+        height: h as f64,
+    };
+    let mut session = RevealSession::new(
+        W,
+        H,
+        10.0,
+        SIZE,
+        frames.len() as u32,
+        vec![RevealLayer {
+            id: "page".into(),
+            rect: full(W, H),
+            code: 0,
+        }],
+        vec![RevealCanvas {
+            id: "world".into(),
+            bounds: full(W, page),
+        }],
+    )
+    .unwrap();
+    let mut cache = TileCache::new(SIZE, 128.0).unwrap();
+    let mut loads = 0;
+    loop {
+        match session.step(&mut cache, 1.0).unwrap() {
+            Step::NeedMemory { .. } => session.memory(true, 0.0).unwrap(),
+            Step::NeedObservations => {
+                for (k, d) in decisions.iter().enumerate() {
+                    session
+                        .observation(k as u32, std::slice::from_ref(d))
+                        .unwrap();
+                }
+            }
+            Step::NeedTile(key) => load(&mut cache, store, key, &mut loads),
+            Step::Checkpoint | Step::Provenance(_) => {}
+            Step::Decode { pass, wanted } => {
+                for (k, f) in frames.iter().enumerate() {
+                    if wanted[k] {
+                        session.frame_buffer().unwrap().copy_from_slice(f);
+                    }
+                    session.push_frame(k as u32, None).unwrap();
+                    loop {
+                        match session.step(&mut cache, 1.0).unwrap() {
+                            Step::NextFrame => break,
+                            Step::NeedTile(key) => load(&mut cache, store, key, &mut loads),
+                            other => panic!("unexpected {other:?} inside a frame"),
+                        }
+                    }
+                }
+                session.end_pass(None).unwrap();
+                loop {
+                    match session.step(&mut cache, 1.0).unwrap() {
+                        Step::PassDone(p) => {
+                            assert_eq!(p, pass);
+                            break;
+                        }
+                        Step::NeedTile(key) => load(&mut cache, store, key, &mut loads),
+                        other => panic!("unexpected {other:?} at the end of a pass"),
+                    }
+                }
+            }
+            Step::Done(_) => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    for id in cache.dirty(None) {
+        store.put(cache.get(id).unwrap());
+        cache.saved(id);
+    }
 }

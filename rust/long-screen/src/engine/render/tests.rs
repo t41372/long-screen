@@ -733,3 +733,71 @@ fn owned_pixels_follow_the_atlas_in_effect() {
     assert_eq!(region.owned_at(39), 100.0);
     assert_eq!(region.owned_at(40), 80.0);
 }
+
+/// A capture of a tiny frame, for [`PageAtRest`] to hold, its page starting at row `id`.
+fn tiny_rest(id: i64) -> lag::Rested {
+    lag::Rested::capture(
+        &lag::Shown {
+            rgba: &[0; 16],
+            width: 2,
+            height: 2,
+            labels: &[0; 4],
+            code: 0,
+            region: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 2.0,
+                height: 2.0,
+            },
+            occlusions: &[],
+            noise: 0.0,
+        },
+        (0, id),
+    )
+}
+
+// im_1130_b frames 31–32 repeat while the bubbles are still apart: the page a springing region is registered on is a
+// frame whose rows stood still for two steps, the last such rest. Failure cases: a frame that stood still for one step
+// and then moved taken as the reference; a capture from an earlier rest promoted when the region settles where the
+// reference already shows the page; a new rest, elsewhere or where the reference was taken (a link preview may have
+// loaded in between), not replacing the reference; a capture taken again on every step of one rest.
+#[test]
+fn the_page_at_rest_is_a_frame_whose_rows_stood_still_for_two_steps() {
+    let mut page = PageAtRest::default();
+    let mut captures = 0;
+    // Each capture is told apart by the row its page starts at: its number.
+    let mut step = |page: &mut PageAtRest, (resting, settled): (bool, bool), y: i64| {
+        page.step(resting, settled, (0, y), "c", || {
+            captures += 1;
+            Some(tiny_rest(captures))
+        })
+    };
+    let at = |page: &PageAtRest| {
+        page.reference
+            .as_ref()
+            .map(|(p, _, r)| (p.1, r.trusted().y0))
+    };
+    // One still step at 40, then the rows move.
+    step(&mut page, (true, false), 40);
+    step(&mut page, (false, false), 52);
+    assert_eq!(at(&page), None);
+    // Two still steps at 0.
+    step(&mut page, (true, false), 0);
+    step(&mut page, (true, true), 0);
+    assert_eq!(at(&page), Some((0, 2)));
+    // One still step at 30, a move, and a rest of two steps back at 0.
+    step(&mut page, (false, false), 30);
+    step(&mut page, (true, false), 30);
+    step(&mut page, (false, false), 0);
+    step(&mut page, (true, false), 0);
+    step(&mut page, (true, true), 0);
+    assert_eq!(at(&page), Some((0, 4)));
+    // A rest of three steps at 90.
+    step(&mut page, (false, false), 90);
+    step(&mut page, (true, false), 90);
+    step(&mut page, (true, true), 90);
+    step(&mut page, (true, true), 90);
+    assert_eq!(at(&page), Some((90, 5)));
+    // At 40, at 0, at 30, at 0 and at 90: one capture per rest.
+    assert_eq!(captures, 5);
+}

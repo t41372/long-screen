@@ -74,6 +74,14 @@ export interface RenderDecision {
   deformed?: boolean;
   /** On a deformed decision: the last frame before the rows left their places that showed them at rest. */
   lastRest?: number;
+  /** On a deformed decision: runs of its screen rows painted `dy` rows beyond the placement (`kernels::lag::bubbles`). */
+  pieces?: Piece[];
+}
+/** A run of a frame's screen rows that showed the page `dy` rows beyond the frame's pose. */
+export interface Piece {
+  top: number;
+  rows: number;
+  dy: number;
 }
 export interface RenderObservation {
   frame: number;
@@ -166,6 +174,9 @@ function readDecision(r: ByteReader): RenderDecision {
   if (r.bool()) d.deformed = true;
   const lastRest = r.i32();
   if (lastRest >= 0) d.lastRest = lastRest;
+  const pieces: Piece[] = [];
+  for (let n = r.u32(); n > 0; n--) pieces.push({ top: r.i32(), rows: r.i32(), dy: r.i32() });
+  if (pieces.length) d.pieces = pieces;
   return d;
 }
 

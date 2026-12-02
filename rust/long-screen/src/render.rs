@@ -465,6 +465,17 @@ impl Pass {
                             if let Some(frame) = d.last_rest {
                                 row.set("lastRest", frame);
                             }
+                            if !d.pieces.is_empty() {
+                                let pieces = d.pieces.iter().map(|p| {
+                                    Js::Obj(
+                                        Obj::new()
+                                            .with("top", p.top as f64)
+                                            .with("rows", p.rows as f64)
+                                            .with("dy", p.dy as f64),
+                                    )
+                                });
+                                row.set("pieces", Js::Arr(pieces.collect()));
+                            }
                             Js::Obj(row)
                         })
                         .collect();

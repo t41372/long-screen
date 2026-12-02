@@ -29,6 +29,7 @@ use long_screen::engine::reveal::{
     RevealSession, Step,
 };
 use long_screen::kernels::geometry::Rect;
+use long_screen::kernels::lag::Piece;
 
 /// `ls_reveal_step` was called after `NeedTile` without the tile being inserted.
 pub const STATUS_NOT_PROVIDED: i32 = -2;
@@ -165,6 +166,15 @@ pub extern "C" fn ls_reveal_observation(handle: u32, input: u32, len: u32) -> i3
             let (x, y) = (c.f64()?, c.f64()?);
             let (skip, skipped, deformed) = (c.bool()?, c.bool()?, c.bool()?);
             let last_rest = u32::try_from(c.i32()?).ok();
+            let mut pieces = Vec::new();
+            for _ in 0..c.u32()? {
+                let (top, rows, dy) = (c.i32()?, c.i32()?, c.i32()?);
+                pieces.push(Piece {
+                    top: top as i64,
+                    rows: rows as i64,
+                    dy,
+                });
+            }
             let mut occlusions = Vec::new();
             for _ in 0..c.u32()? {
                 occlusions.push(read_rect(&mut c)?);
@@ -179,6 +189,7 @@ pub extern "C" fn ls_reveal_observation(handle: u32, input: u32, len: u32) -> i3
                 occlusions,
                 deformed,
                 last_rest,
+                pieces,
             });
         }
         Some((frame, decisions))

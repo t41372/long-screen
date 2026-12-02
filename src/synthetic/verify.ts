@@ -946,12 +946,23 @@ export async function verifyFramedChrome(
  *  indexed tile rows must equal `CanvasMeta.tileCount`, and the covered-bit count recomputed from every stored tile's coverage
  *  bitmap must equal `CanvasMeta.observedPixels`. This is content-agnostic (it never decodes pixel colour) and applies to any
  *  canvas with tiles — moving, fixed or presentation — so it catches drift between what a canvas believes it holds and what its
- *  tiles actually contain, independent of the per-layer world-truth checks above. */
+ *  tiles actually contain, independent of the per-layer world-truth checks above. It also counts the rows at the top and the
+ *  bottom of the canvas's bounds that no tile covers in any column (`blank`): rows the canvas claims that nothing painted,
+ *  which a print shows as a transparent band next to its bars. */
 export async function verifyCanvasAccounting(
   result: VerifiableRun,
   canvas: CanvasMeta,
-): Promise<{ canvasId: string; tileRows: number; countedPixels: number; tileCountOk: boolean; observedPixelsOk: boolean }> {
-  const { store } = result;
+): Promise<{
+  canvasId: string;
+  tileRows: number;
+  countedPixels: number;
+  tileCountOk: boolean;
+  observedPixelsOk: boolean;
+  blank: [number, number];
+}> {
+  const { store } = result, size = result.tileSize, b = canvas.bounds;
+  const y0 = Math.floor(b.y), x0 = Math.floor(b.x), x1 = Math.ceil(b.x + b.width);
+  const painted = new Uint8Array(Math.max(0, Math.ceil(b.y + b.height) - y0));
   let tileRows = 0, countedPixels = 0;
   for await (const { value: t } of iterate<TileIndex>(store, `tile-index/${canvas.id}/0/`)) {
     tileRows++;
@@ -960,12 +971,18 @@ export async function verifyCanvasAccounting(
       throw new Error(`Indexed tile ${canvas.id}/0/${t.x}_${t.y} is missing.`);
     }
     countedPixels += countCovered(stored.coverage);
+    for (let i = 0; i < size * size; i++) {
+      const x = t.x * size + i % size, row = t.y * size + Math.floor(i / size) - y0;
+      if (stored.coverage[i >> 3] & (1 << (i & 7)) && x >= x0 && x < x1 && row >= 0 && row < painted.length) painted[row] = 1;
+    }
   }
+  const top = painted.findIndex((p) => p === 1), bottom = painted.findLastIndex((p) => p === 1);
   return {
     canvasId: canvas.id,
     tileRows,
     countedPixels,
     tileCountOk: tileRows === canvas.tileCount,
     observedPixelsOk: countedPixels === canvas.observedPixels,
+    blank: top < 0 ? [painted.length, 0] : [top, painted.length - 1 - bottom],
   };
 }

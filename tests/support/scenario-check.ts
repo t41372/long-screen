@@ -85,6 +85,17 @@ export const TRUTH_RATCHETS: Record<string, Record<string, { missing?: number; i
   'spring-thread-drag': { body: { missing: 4320 } },
   'spring-thread-flick-moving': { body: { missing: 1620 } },
 };
+/** Rows at the top or bottom of a canvas's bounds that no tile covers (`verifyCanvasAccounting`'s `blank`), where they
+ *  are known today: ratchets, measured on 2026-12-03, that only move down. The page region's rect starts at row 18, but
+ *  its first ownership epoch leaves rows 18–96 to the bar, and the page canvas's top is the first frame: its first 78
+ *  rows are never painted. The fixed strip the learner gives the 20 px column at the left edge (`TRUTH_RATCHETS`)
+ *  starts at row 18 too, under the bar in every frame: its first 30. The framed print covers both with the bar's band.
+ *  A follow-up. */
+export const BLANK_EDGE_RATCHETS: Record<string, Record<string, number>> = {
+  'toolbar-collapse': { 'layer-0-part-0': 78, 'layer-2-part-0': 30 },
+  'light-toolbar-collapse': { 'layer-0-part-0': 78 },
+  'toolbar-returns': { 'layer-0-part-0': 78, 'layer-2-part-0': 30 },
+};
 /** Runs a named scenario through the real engine and asserts its ground-truth invariants. */
 export async function checkScenario(name: string, settings: Partial<Settings> = {}): Promise<ScenarioReport> {
   const scenario = buildScenario(name), result = await runScenario(scenario, { ...scenario.settings, ...settings });
@@ -190,6 +201,11 @@ async function checkResult(name: string, scenario: Scenario, result: RunResult):
       a.countedPixels,
       canvas.observedPixels,
       `${name}/${canvas.id}: recomputed covered pixels ${a.countedPixels} vs observedPixels ${canvas.observedPixels}`,
+    );
+    const allowed = BLANK_EDGE_RATCHETS[name]?.[canvas.id] ?? 0;
+    assert(
+      Math.max(...a.blank) <= allowed,
+      `${name}/${canvas.id}: ${a.blank[0]} rows at the top and ${a.blank[1]} at the bottom of the canvas's bounds that nothing painted`,
     );
   }
   const report: ScenarioReport = {

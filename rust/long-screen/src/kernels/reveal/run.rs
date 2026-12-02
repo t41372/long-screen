@@ -17,8 +17,12 @@ use super::model::{self, LayerModel};
 use super::rest::RestCells;
 use super::stats::Acc;
 use super::stats::{CellMap, LayerStats};
-use super::{tolerance, CanvasView, Footprint, Frame, BLOCK, CELL, TIER_FRINGE, TIER_VEIL};
+use super::{
+    tolerance, CanvasView, Footprint, Frame, BLOCK, CELL, TIER_FRINGE, TIER_OPAQUE, TIER_VEIL,
+};
+use crate::kernels::lag::{self, Piece};
 use crate::kernels::overscroll::{self, Edges, Pose};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +61,10 @@ pub struct Decision {
     /// (`kernels::lag::Springs::last_rest`). [`Reveal::rest_canvases`] counts the layer's decisions after that
     /// frame as deformed: the spring was under way before it was seen.
     pub last_rest: Option<u32>,
+    /// On a deformed decision: runs of the frame's screen rows that show the page `dy` rows beyond the pose, put back
+    /// where the frames at rest showed it (`kernels::lag::bubbles`). The frame votes once, as it shows the page with
+    /// them put back (`kernels::lag::source_rows`), and its block copies take each row from where the frame shows it.
+    pub pieces: Vec<Piece>,
     /// Set by [`Reveal::rest_canvases`]: the frame before or after it repeats its pose on the same canvas, its rows in
     /// place or out of them alike. Only such a frame shows the page at rest: rows moving together may keep the
     /// distances a spring pulled them to without a strip showing it (im_1130_b frames 96–112, bouncing back from the
@@ -219,6 +227,39 @@ fn layer_mask<'a>(l: &'a Layer, d: &Decision) -> std::borrow::Cow<'a, [u8]> {
     }
 }
 
+/// A block copy voted from a frame shown with its pieces put back, as a copy from the frame itself: `rows[y - y0]` is
+/// the frame's row that shown row `y` comes from (`kernels::lag::source_rows`; -1: none), rows outside it their own.
+/// Each row of the block is read from where the frame shows it (`BlockWrite::shift`); rows not shown are not copied.
+fn remap(write: BlockWrite, rows: &[i64], y0: i64) -> BlockWrite {
+    let source = |y: i64| {
+        (y >= y0)
+            .then(|| rows.get((y - y0) as usize).copied())
+            .flatten()
+            .unwrap_or(y)
+    };
+    let (mut shift, mut mask) = ([0i16; BLOCK], write.rows.unwrap_or([u16::MAX; BLOCK]));
+    for r in 0..BLOCK {
+        let y = write.sy + r as i64;
+        match source(y) {
+            from if from < 0 => mask[r] = 0,
+            from => shift[r] = (from - y) as i16,
+        }
+    }
+    let rows = (write.rows.is_some() || mask != [u16::MAX; BLOCK]).then_some(mask);
+    match shift {
+        _ if shift.iter().all(|&d| d == shift[0]) => BlockWrite {
+            sy: write.sy + shift[0] as i64,
+            rows,
+            ..write
+        },
+        _ => BlockWrite {
+            rows,
+            shift: Some(shift),
+            ..write
+        },
+    }
+}
+
 fn footprint<'a>(l: &Layer, mask: &'a [u8]) -> Footprint<'a> {
     Footprint {
         x: l.x,
@@ -336,6 +377,26 @@ impl Reveal {
             d.reference = c.rest.is_none() && d.at_rest;
             d.sprung = c.rest.is_some();
         }
+    }
+
+    /// A frame of decision `d` as the page at rest shows it: within its layer, each of the decision's pieces' rows at
+    /// their place and the rows a piece leaves the background beside it ([`lag::source_rows`]).
+    fn at_rest<'a>(&self, d: &Decision, rgba: &'a [u8]) -> Cow<'a, [u8]> {
+        if d.pieces.is_empty() {
+            return Cow::Borrowed(rgba);
+        }
+        let layer = &self.layers[d.layer];
+        let (y0, y1) = (layer.y, layer.y + layer.height as i64);
+        let columns = (layer.x, layer.x + layer.width as i64);
+        let rows = lag::source_rows(&d.pieces, y0, y1);
+        Cow::Owned(lag::shifted(
+            rgba,
+            4,
+            (self.width, self.height),
+            columns,
+            y0,
+            &rows,
+        ))
     }
 
     /// The sides ([`overscroll::SIDES`] order) at which a decision's pose rests at its page's edge.
@@ -628,8 +689,12 @@ impl Reveal {
                 for (d, run) in fresh {
                     let l = d.layer;
                     if run == 1 {
+                        // As its own pieces put it back: a run's frames can lag by different rows.
                         let keep = self.pass == Pass::Write && self.resting(&d).contains(&true);
-                        self.layers[l].first = keep.then(|| current.map(<[u8]>::to_vec)).flatten();
+                        let first = keep
+                            .then(|| current.map(|rgba| self.at_rest(&d, rgba).into_owned()))
+                            .flatten();
+                        self.layers[l].first = first;
                     }
                     self.layers[l].pending = Some((index, d, run));
                 }
@@ -727,83 +792,146 @@ impl Reveal {
                 }
             }
         }
-        // Where the page rested before the rows first left their places, later frames are no cleaner than a veiled
-        // view of it; where it rested with its rows in place, neither are frames that moved or whose rows were not.
-        let canvas = &self.canvases[d.canvas];
-        let caps: Vec<&RestCells> = [
-            canvas.rest.as_ref().filter(|_| !d.reference),
-            canvas.settled.as_ref().filter(|_| d.deformed || !d.at_rest),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        if !caps.is_empty() {
+        let _ = labels;
+        let rest = self.resting(d);
+        // A frame with pieces votes as the page at rest shows it: each piece's rows at their place, the rows it leaves
+        // the background beside it (`lag::source_rows`). What says where a pixel was seen, the layer's mask and the
+        // cells' tiers, moves with its row; a cell taking rows from two cells takes the lower tier.
+        let (y0, y1) = (layer.y, layer.y + layer.height as i64);
+        let source = (!d.pieces.is_empty()).then(|| lag::source_rows(&d.pieces, y0, y1));
+        let shown = self.at_rest(d, rgba);
+        let shown_before = before.map(|b| self.at_rest(d, b));
+        let before = shown_before.as_deref();
+        let frame = Frame {
+            rgba: &shown,
+            width: w,
+            height: h,
+        };
+        let row_of = |y: i64| {
+            source
+                .as_ref()
+                .and_then(|rows| (y >= y0).then(|| rows.get((y - y0) as usize)).flatten())
+                .copied()
+                .unwrap_or(y)
+        };
+        let mask = match &source {
+            Some(_) if !mask.is_empty() => {
+                let lw = layer.width;
+                let mut moved = vec![0u8; mask.len()];
+                for (r, row) in moved.chunks_mut(lw).enumerate() {
+                    let from = row_of(y0 + r as i64) - y0;
+                    if (0..layer.height as i64).contains(&from) {
+                        let f = from as usize * lw;
+                        row.copy_from_slice(&mask[f..f + lw]);
+                    }
+                }
+                std::borrow::Cow::Owned(moved)
+            }
+            _ => mask,
+        };
+        if source.is_some() {
+            let raw = tiers.clone();
             for cy in 0..m.ch {
+                let cells: Vec<Option<usize>> = (0..CELL as i64)
+                    .map(|k| {
+                        let from =
+                            (row_of(m.y + (cy * CELL) as i64 + k) - m.y).div_euclid(CELL as i64);
+                        (0..m.ch as i64).contains(&from).then_some(from as usize)
+                    })
+                    .collect();
                 for cx in 0..m.cw {
-                    let i = cy * m.cw + cx;
-                    if tiers[i] <= TIER_VEIL {
-                        continue;
-                    }
-                    let (wx, wy) = (
-                        m.x + (cx * CELL) as i64 + d.x,
-                        m.y + (cy * CELL) as i64 + d.y,
-                    );
-                    let c = CELL as i64;
-                    if caps
+                    tiers[cy * m.cw + cx] = cells
                         .iter()
-                        .any(|rest| (0..c).any(|dy| (0..c).any(|dx| rest.seen(wx + dx, wy + dy))))
-                    {
-                        tiers[i] = TIER_VEIL;
-                    }
+                        .map(|c| c.map_or(TIER_OPAQUE, |c| raw[c * m.cw + cx]))
+                        .min()
+                        .unwrap_or(TIER_OPAQUE);
                 }
             }
         }
-        let tm = TierMap {
-            x: m.x,
-            y: m.y,
-            cw: m.cw,
-            ch: m.ch,
-            tier: &tiers,
-        };
-        let _ = labels;
-        let rest = self.resting(d);
-        let c = &mut self.canvases[d.canvas];
-        match self.pass {
-            Pass::Agree => {
-                if let Some(cons) = c.consensus.as_mut() {
-                    cons.observe(&frame, &fp, &tm, (d.x, d.y));
-                }
-            }
-            Pass::Write => {
-                if let (Some(cons), Some(out)) = (c.consensus.as_ref(), c.output.as_mut()) {
-                    let start = self.writes.len();
-                    let still_previous = before.map(|rgba| Frame {
-                        rgba,
-                        width: w,
-                        height: h,
-                    });
-                    out.emit(
-                        cons,
-                        &frame,
-                        still_previous.as_ref(),
-                        &fp,
-                        &tm,
-                        (d.x, d.y),
-                        tau,
-                        index,
-                        &c.main,
-                        &mut self.writes,
-                        blocks::Rest {
-                            sides: rest,
-                            first: first.as_ref(),
-                        },
-                    );
-                    for w in &mut self.writes[start..] {
-                        w.canvas = d.canvas as u32;
+        {
+            let pose = (d.x, d.y);
+            let fp = footprint(layer, &mask);
+            let (cy0, cy1) = (0, m.ch);
+            // Where the page rested before the rows first left their places, later frames are no cleaner than a veiled
+            // view of it; where it rested with its rows in place, neither are frames that moved or whose rows were not.
+            let canvas = &self.canvases[d.canvas];
+            let caps: Vec<&RestCells> = [
+                canvas.rest.as_ref().filter(|_| !d.reference),
+                canvas.settled.as_ref().filter(|_| d.deformed || !d.at_rest),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if !caps.is_empty() {
+                for cy in cy0..cy1 {
+                    for cx in 0..m.cw {
+                        let i = cy * m.cw + cx;
+                        if tiers[i] <= TIER_VEIL {
+                            continue;
+                        }
+                        let (wx, wy) = (
+                            m.x + (cx * CELL) as i64 + pose.0,
+                            m.y + (cy * CELL) as i64 + pose.1,
+                        );
+                        let c = CELL as i64;
+                        if caps.iter().any(|rest| {
+                            (0..c).any(|dy| (0..c).any(|dx| rest.seen(wx + dx, wy + dy)))
+                        }) {
+                            tiers[i] = TIER_VEIL;
+                        }
                     }
                 }
             }
-            _ => {}
+            let tm = TierMap {
+                x: m.x,
+                y: m.y,
+                cw: m.cw,
+                ch: m.ch,
+                tier: &tiers,
+            };
+            let c = &mut self.canvases[d.canvas];
+            match self.pass {
+                Pass::Agree => {
+                    if let Some(cons) = c.consensus.as_mut() {
+                        cons.observe(&frame, &fp, &tm, pose);
+                    }
+                }
+                Pass::Write => {
+                    if let (Some(cons), Some(out)) = (c.consensus.as_ref(), c.output.as_mut()) {
+                        let start = self.writes.len();
+                        let still_previous = before.map(|rgba| Frame {
+                            rgba,
+                            width: w,
+                            height: h,
+                        });
+                        out.emit(
+                            cons,
+                            &frame,
+                            still_previous.as_ref(),
+                            &fp,
+                            &tm,
+                            pose,
+                            tau,
+                            index,
+                            &c.main,
+                            &mut self.writes,
+                            blocks::Rest {
+                                sides: rest,
+                                first: first.as_ref(),
+                            },
+                        );
+                        for w in &mut self.writes[start..] {
+                            w.canvas = d.canvas as u32;
+                        }
+                        if let Some(rows) = &source {
+                            let voted = self.writes.split_off(start);
+                            self.writes
+                                .extend(voted.into_iter().map(|w| remap(w, rows, y0)));
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
         drop(mask);
         self.layers[d.layer].controls = Some(tracks);
@@ -867,7 +995,11 @@ impl Reveal {
 
 #[cfg(test)]
 mod tests {
-    use super::{admitted, canvas_bytes, layer_bytes, Decision, Pass, Reveal};
+    use super::{admitted, canvas_bytes, layer_bytes, remap, Decision, Pass, Reveal};
+    use crate::kernels::lag::{self, Piece};
+    use crate::kernels::overscroll::Edges;
+    use crate::kernels::reveal::blocks::{BlockWrite, Kind};
+    use crate::kernels::reveal::BLOCK;
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
 
@@ -946,6 +1078,7 @@ mod tests {
             occlusions: Vec::new(),
             deformed: false,
             last_rest: None,
+            pieces: Vec::new(),
             at_rest: false,
             reference: false,
             sprung: false,
@@ -1209,5 +1342,151 @@ mod tests {
             got,
             vec![vec![true, true], vec![true, true], vec![false, true]]
         );
+    }
+
+    /// For each row of `write`'s block, the frame row each of its pixels is copied from (`None`: not copied), as the
+    /// host copies them: row `r` of a copy reads the frame's row `sy + r`, moved `shift[r]` rows further.
+    fn sources(w: &BlockWrite) -> Vec<[Option<i64>; BLOCK]> {
+        (0..BLOCK)
+            .map(|r| {
+                let mut row = [None; BLOCK];
+                for (x, px) in row.iter_mut().enumerate() {
+                    if w.rows.is_none_or(|m| m[r] & (1 << x) != 0) {
+                        *px = Some(w.sy + r as i64 + w.shift.map_or(0, |s| s[r] as i64));
+                    }
+                }
+                row
+            })
+            .collect()
+    }
+
+    // Review of PR #13: the context veto at a page edge holds a still run's last frame, which votes as the page at rest
+    // shows it, against the run's first frame; im_1130_b's rest at the end of the thread began with its rows 97 rows
+    // off, and that frame was kept as decoded. Failure cases: a first frame with pieces kept as decoded; kept with the
+    // pieces of a later frame of the run; kept when the run does not rest at an edge.
+    #[test]
+    fn the_first_frame_of_a_rest_at_an_edge_is_kept_as_the_page_at_rest_shows_it() {
+        let (w, h) = (16usize, 64usize);
+        let mut r = Reveal::new(w, h, 10.0);
+        r.add_layer(0, 8, w, 48, 0);
+        r.add_canvas(0, 0, w, 400);
+        r.edges.insert(
+            (0, 0),
+            Edges {
+                bottom: Some(200),
+                ..Edges::default()
+            },
+        );
+        r.begin(Pass::Write);
+        // Every row its own colour.
+        let rgba: Vec<u8> = (0..h)
+            .flat_map(|y| [y as u8 * 3, 0, 0, 255].repeat(w))
+            .collect();
+        let piece = Piece {
+            top: 30,
+            rows: 10,
+            dy: -4,
+        };
+        let at = |y, pieces: Vec<Piece>| {
+            vec![Decision {
+                pieces,
+                ..d(0, 0, 0, y)
+            }]
+        };
+        r.frame(0, Some(&rgba), None, None, None, &at(200, vec![piece]));
+        let rows = lag::source_rows(&[piece], 8, 56);
+        let want = lag::shifted(&rgba, 4, (w, h), (0, w as i64), 8, &rows);
+        assert_ne!(want, rgba);
+        assert_eq!(r.layers[0].first.as_deref(), Some(&want[..]));
+        let later = Piece { dy: -2, ..piece };
+        r.frame(
+            1,
+            Some(&rgba),
+            Some(&rgba),
+            None,
+            None,
+            &at(200, vec![later]),
+        );
+        assert_eq!(r.layers[0].first.as_deref(), Some(&want[..]));
+        r.frame(
+            2,
+            Some(&rgba),
+            Some(&rgba),
+            None,
+            None,
+            &at(100, vec![piece]),
+        );
+        assert_eq!(r.layers[0].first, None);
+    }
+
+    // A frame with pieces votes as the page at rest shows it; its block copies must take each row from where the
+    // frame shows it, as one copy of the whole block where every row is on the screen. Failure cases: a block inside a
+    // piece's rows copied from the pose's rows; one across a piece's edge copied from one row offset, or split into
+    // copies of some rows (which keep the block's previous owner and conflicts); the rows a piece leaves, which repeat
+    // one row, copied from their own rows; a copy of some pixels only widened to the whole block; a block outside the
+    // rows moved; rows not shown copied.
+    #[test]
+    fn a_block_of_a_frame_with_pieces_is_copied_from_where_the_frame_shows_it() {
+        let write = |sy: i64, rows: Option<[u16; BLOCK]>| BlockWrite {
+            canvas: 0,
+            gx: 3,
+            gy: 9,
+            sx: 48,
+            sy,
+            frame: 7,
+            kind: Kind::Component,
+            rows,
+            shift: None,
+        };
+        // Shown rows 100..200: 100..140 from 6 rows below, 140..146 repeat row 146, the rest their own.
+        let y0 = 100;
+        let map: Vec<i64> = (100..200)
+            .map(|y| match y {
+                ..140 => y + 6,
+                140..146 => 146,
+                _ => y,
+            })
+            .collect();
+        let expect = |sy: i64| -> Vec<[Option<i64>; BLOCK]> {
+            (0..BLOCK as i64)
+                .map(|r| {
+                    let y = sy + r;
+                    [Some(if (y0..200).contains(&y) {
+                        map[(y - y0) as usize]
+                    } else {
+                        y
+                    }); BLOCK]
+                })
+                .collect()
+        };
+        for sy in [104, 132, 140, 150, 60, 92] {
+            let got = remap(write(sy, None), &map, y0);
+            assert_eq!(sources(&got), expect(sy), "sy {sy}: {got:?}");
+            assert_eq!(
+                (got.gx, got.gy, got.sx, got.frame, got.rows),
+                (3, 9, 48, 7, None)
+            );
+        }
+        assert_eq!(remap(write(150, None), &map, y0), write(150, None));
+        assert_eq!(remap(write(110, None), &map, y0), write(116, None));
+        // A copy of the block's left half keeps to it.
+        let half = [0x00FFu16; BLOCK];
+        let got = remap(write(132, Some(half)), &map, y0);
+        let mut want = expect(132);
+        for row in want.iter_mut() {
+            for px in row[8..].iter_mut() {
+                *px = None;
+            }
+        }
+        assert_eq!(sources(&got), want, "{got:?}");
+        // Rows not shown (-1, past the region's edge) are not copied.
+        let edge: Vec<i64> = (100..200).map(|y| if y >= 190 { -1 } else { y }).collect();
+        let got = remap(write(184, None), &edge, y0);
+        let mut want: Vec<[Option<i64>; BLOCK]> =
+            (0..BLOCK as i64).map(|r| [Some(184 + r); BLOCK]).collect();
+        for row in want[6..].iter_mut() {
+            *row = [None; BLOCK];
+        }
+        assert_eq!(sources(&got), want, "{got:?}");
     }
 }

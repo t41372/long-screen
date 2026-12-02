@@ -413,6 +413,12 @@ pub extern "C" fn ls_render_step(
                     out.bool(d.reused_exact_observation);
                     out.bool(d.deformed);
                     out.i32(d.last_rest.map_or(-1, |f| f as i32));
+                    out.u32(d.pieces.len() as u32);
+                    for p in &d.pieces {
+                        out.i32(p.top as i32);
+                        out.i32(p.rows as i32);
+                        out.i32(p.dy);
+                    }
                 }
                 out.bool(outcome.latest.is_some());
                 if let Some(latest) = &outcome.latest {

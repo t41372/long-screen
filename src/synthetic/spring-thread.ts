@@ -172,8 +172,8 @@ export function springThread(kind: 'flick' | 'drag', moving = false): Scenario {
       ...(moving
         ? { maxMissing: 540, maxMismatched: 89301, maxBrokenCells: 3, maxStray: 213064 }
         : kind === 'flick'
-        ? { maxMissing: 540, maxMismatched: 46316, maxBrokenCells: 3, maxStray: 212080 }
-        : { maxMissing: 1080, maxMismatched: 53850, maxProvisional: 1145, maxBrokenCells: 2, maxStray: 182054 }),
+        ? { maxMissing: 540, maxMismatched: 46288, maxBrokenCells: 3, maxStray: 212076 }
+        : { maxMissing: 1080, maxMismatched: 29342, maxProvisional: 1145, maxBrokenCells: 1, maxStray: 115166 }),
       diagnostics: { present: [], absent: ['UNPLACED_FRAGMENT', 'SCALE_CHANGE_FRAGMENT', 'PROCESSING_ERROR'] },
     },
   };

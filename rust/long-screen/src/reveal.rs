@@ -7,6 +7,7 @@ use crate::engine::catalog::Param;
 use crate::engine::reveal::{
     ObservedDecision, Outcome, Pass, RevealCanvas, RevealLayer, RevealSession, Step, PASSES,
 };
+use crate::kernels::lag::Piece;
 use crate::solve::kind_str;
 use crate::source::FrameSource;
 use crate::value::{detail, read_rect, Js, Obj, Typed};
@@ -46,6 +47,20 @@ fn decisions_of(row: &Obj) -> Vec<ObservedDecision> {
                     .map(Js::num)
                     .filter(|n| *n >= 0.0)
                     .map(|n| n as u32),
+                pieces: d
+                    .get("pieces")
+                    .and_then(Js::as_arr)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Js::as_obj)
+                            .map(|p| Piece {
+                                top: p.num("top") as i64,
+                                rows: p.num("rows") as i64,
+                                dy: p.num("dy") as i32,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
                 occlusions: p
                     .and_then(|p| p.get("occlusions"))
                     .and_then(Js::as_arr)
