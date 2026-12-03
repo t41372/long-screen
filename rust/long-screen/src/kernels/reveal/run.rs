@@ -62,7 +62,7 @@ pub struct Decision {
     /// frame as deformed: the spring was under way before it was seen.
     pub last_rest: Option<u32>,
     /// On a deformed decision: runs of the frame's screen rows that show the page `dy` rows beyond the pose, put back
-    /// where the frames at rest showed it (`kernels::lag::bubbles`). The frame votes once, as it shows the page with
+    /// where the frames at rest showed it (`kernels::lag::pieces_of`). The frame votes once, as it shows the page with
     /// them put back (`kernels::lag::source_rows`), and its block copies take each row from where the frame shows it.
     pub pieces: Vec<Piece>,
     /// Set by [`Reveal::rest_canvases`]: the frame before or after it repeats its pose on the same canvas, its rows in

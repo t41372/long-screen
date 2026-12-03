@@ -179,7 +179,7 @@ pub struct RenderDecision {
     /// (`kernels::lag::Springs::last_rest`), if the layer had one. Written as `lastRest: <frame>` when set.
     pub last_rest: Option<u32>,
     /// On a deformed decision: runs of the frame's screen rows painted `dy` rows beyond the placement, put back on the
-    /// page as it last rested (`kernels::lag::register`, `bubbles`); the rows a run leaves show the background row next
+    /// page as it last rested and as the frames since grew it (`kernels::lag::track`, `pieces_of`); the rows a run leaves show the background row next
     /// to it, or nothing at the region's edge (`kernels::lag::source_rows`); every other row is painted at the
     /// placement.
     pub pieces: Vec<lag::Piece>,
@@ -491,11 +491,11 @@ struct Paint {
     /// [`lag::source_rows`]); the consistency mask and the occlusions (`moved`: those over a piece's rows, where its
     /// rows land) go with the rows.
     pieces: Vec<lag::Piece>,
-    /// The screen rows of the pieces whose strips matched the page at rest, as (top, rows, dy): the consistency mask,
-    /// which compares the frame with its neighbours at the step between their poses where a piece's rows do not sit,
-    /// holds their pixels that show the page as it rested consistent ([`lag::confirm`]). The rest of a piece's rows,
-    /// carried with it, keep what the mask says.
-    verified: Vec<(i64, i64, i32)>,
+    /// The pixels of the pieces whose strips matched the page that show what the page held before this frame, as runs
+    /// (screen row, first column, end column; [`PageAtRest::track`]): the consistency mask, which compares the frame with
+    /// its neighbours at the step between their poses where a piece's rows do not sit, holds them consistent
+    /// ([`lag::mark`]). The rest of a piece's rows, carried with it, keep what the mask says.
+    confirmed: Vec<(i64, i64, i64)>,
     shown: Option<Box<(Vec<u8>, Vec<u8>)>>,
     moved: Vec<Rect>,
     /// The rows the pieces leave at the region's top and bottom edges, which show nothing ([`lag::left_at_edges`]).
@@ -695,8 +695,9 @@ impl RenderSession {
 
     /// Sizes the tile cache for this pass: the memory setting less what the pass itself holds (the ring's frames
     /// and the frame-sized planes around them, each fixed region's saved copy and history, 8 MB of headroom), then
-    /// raised to what one frame paints. Returns the `MEMORY_BUDGET_RAISED` diagnostic (info) when it had to raise the limit:
-    /// `from`, `to` and `mb` for the message, and a `{ budgetMB, tiles, raisedBy }` detail.
+    /// raised to what one frame paints. The pages the moving regions are tracked on ([`PageAtRest`]) come off it as they
+    /// grow and go ([`TileCache::hold`]). Returns the `MEMORY_BUDGET_RAISED` diagnostic (info) when it had to raise the
+    /// limit: `from`, `to` and `mb` for the message, and a `{ budgetMB, tiles, raisedBy }` detail.
     pub fn configure_tiles(&self, cache: &mut TileCache, memory_mb: f64) -> Option<Diagnostic> {
         let fixed_bytes = self
             .regions
@@ -1239,7 +1240,7 @@ impl RenderSession {
                             deformed: false,
                             last_rest: None,
                             pieces: Vec::new(),
-                            verified: Vec::new(),
+                            confirmed: Vec::new(),
                             shown: None,
                             moved: Vec::new(),
                             left: [0, 0],
@@ -1274,10 +1275,9 @@ impl RenderSession {
                         self.rest_on_repeat(&raw, &p, io.labels, region_at);
                         // The repeat shows the frame it repeats: its rows are where that frame's pieces put them.
                         let pose = (js_round(p.x) as i64, js_round(p.y) as i64);
-                        if d.deformed {
-                            d.pieces = self
-                                .rested
-                                .get(&raw.layer)
+                        let page = self.rested.get(&raw.layer);
+                        if d.deformed || page.is_some_and(|page| page.tracking) {
+                            d.pieces = page
                                 .and_then(|page| page.painted.as_ref())
                                 .filter(|last| last.pose == pose && last.canvas == p.canvas)
                                 .map(|last| last.pieces.clone())
@@ -1402,7 +1402,7 @@ impl RenderSession {
             paint.last_rest = springs.deformed.then_some(springs.last_rest).flatten();
             let (resting, settled, deformed) =
                 (springs.resting(), springs.settled(), springs.deformed);
-            (paint.pieces, paint.verified) = self.register_step(
+            (paint.pieces, paint.confirmed) = self.register_step(
                 raw,
                 paint,
                 index,
@@ -1411,6 +1411,10 @@ impl RenderSession {
                 region_at,
                 (resting, settled, deformed),
             );
+            // The pages the moving regions are tracked on grow and go with the frames: what they hold comes off what
+            // the budget leaves the tiles.
+            io.cache
+                .hold(self.rested.values().map(PageAtRest::bytes).sum::<usize>() as f64);
             let neighbours = paint.neighbours.as_ref().unwrap();
             let region = &self.regions[region_at];
             let own = vote(job.votes[0].as_deref(), &region.id)?;
@@ -1447,32 +1451,7 @@ impl RenderSession {
                 },
                 &mut self.mask,
             );
-            if !paint.verified.is_empty() {
-                let pose = (js_round(paint.p.x) as i64, js_round(paint.p.y) as i64);
-                let reference = self
-                    .rested
-                    .get(&raw.layer)
-                    .and_then(|p| p.reference.as_ref());
-                if let Some((_, _, rested)) = reference {
-                    let shown = lag::Shown {
-                        rgba: &self.ring.slots[current].pixels,
-                        width: self.width,
-                        height: self.height,
-                        labels: io.labels,
-                        code: region.code,
-                        region: region.rect,
-                        occlusions: raw.occlusions.as_deref().unwrap_or(&[]),
-                        noise: self.noise,
-                    };
-                    lag::confirm(
-                        &shown,
-                        pose,
-                        &rested.trusted(),
-                        &paint.verified,
-                        &mut self.mask,
-                    );
-                }
-            }
+            lag::mark(&paint.confirmed, self.width, &mut self.mask);
             if !paint.pieces.is_empty() {
                 let r = region.rect;
                 let (y0, y1) = (r.y.ceil() as i64, (r.y + r.height).floor() as i64);
@@ -1620,9 +1599,10 @@ impl RenderSession {
         Ok(None)
     }
 
-    /// Keeps the page as the region's frames at rest show it ([`PageAtRest`]), and for a deformed frame returns its
-    /// rows put back on that page ([`lag::register`], [`lag::bubbles`]): none when the region has not rested on this
-    /// canvas.
+    /// Keeps the page as the region's frames show it ([`PageAtRest`]), and from the region's first deformed frame on the
+    /// page's canvas returns each frame's rows put back on that page ([`lag::track`]), with the pixels of them that show
+    /// what the page held before the frame ([`PageAtRest::track`]): none before, or when the region has not rested on
+    /// this canvas.
     #[allow(clippy::too_many_arguments)]
     fn register_step(
         &mut self,
@@ -1633,7 +1613,7 @@ impl RenderSession {
         labels: &[u8],
         region_at: usize,
         (resting, settled, deformed): (bool, bool, bool),
-    ) -> (Vec<lag::Piece>, Vec<(i64, i64, i32)>) {
+    ) -> (Vec<lag::Piece>, Vec<(i64, i64, i64)>) {
         let pose = (js_round(paint.p.x) as i64, js_round(paint.p.y) as i64);
         let region = &self.regions[region_at];
         let shown = lag::Shown {
@@ -1653,36 +1633,29 @@ impl RenderSession {
             canvas: paint.p.canvas.clone(),
             pieces: Vec::new(),
         });
-        page.step(resting, settled, pose, &paint.p.canvas, || {
-            Some(lag::Rested::capture(&shown, pose))
-        });
-        let reference = page
-            .reference
-            .as_ref()
-            .filter(|(_, canvas, _)| deformed && *canvas == paint.p.canvas);
-        let Some((_, _, rested)) = reference else {
+        if !resting {
+            page.rest_taken = false;
+        }
+        if !(page.tracking && page.on(&paint.p.canvas)) {
+            page.step(resting, settled, pose, &paint.p.canvas, || {
+                Some(lag::Page::capture(&shown, pose))
+            });
+        }
+        if !page.on(&paint.p.canvas) || !(deformed || page.tracking) {
             return (Vec::new(), Vec::new());
-        };
-        let strips = lag::register(&shown, pose, &rested.trusted());
-        let pieces = lag::bubbles(&shown, &strips);
-        let verified = pieces
-            .iter()
-            .flat_map(|p| {
-                strips.iter().filter_map(move |s| {
-                    let (top, bottom) = (s.top.max(p.top), (s.top + s.rows).min(p.top + p.rows));
-                    (s.dy == Some(p.dy) && bottom > top).then_some((top, bottom - top, p.dy))
-                })
-            })
-            .collect();
+        }
+        page.tracking = true;
+        let (pieces, confirmed) = page.track(&shown, pose, settled);
         if let Some(painted) = page.painted.as_mut() {
             painted.pieces = pieces.clone();
         }
-        (pieces, verified)
+        (pieces, confirmed)
     }
 
     /// For a frame that repeats the one before at the same pose ([`Stage::Decide`]): once the rows stand still, keeps the
     /// page as the last frame the region painted showed it there, if that frame is still in the ring (the repeat shows
-    /// the same pixels).
+    /// the same pixels); while the region is tracked, a rest of two steps takes that frame into the page as one, and the
+    /// repeats show it so ([`PageAtRest::track`]).
     fn rest_on_repeat(
         &mut self,
         raw: &PlanPlacement,
@@ -1703,18 +1676,27 @@ impl RenderSession {
             .and_then(|last| self.ring.get(last.frame as i64));
         let region = &self.regions[region_at];
         let (ring, width, height, noise) = (&self.ring, self.width, self.height, self.noise);
+        let shown = |slot: usize| lag::Shown {
+            rgba: &ring.slots[slot].pixels,
+            width,
+            height,
+            labels,
+            code: region.code,
+            region: region.rect,
+            occlusions: raw.occlusions.as_deref().unwrap_or(&[]),
+            noise,
+        };
+        if page.tracking && page.on(&p.canvas) {
+            if let Some(slot) = slot.filter(|_| settled && !page.rest_taken) {
+                let (pieces, _) = page.track(&shown(slot), pose, true);
+                if let Some(painted) = page.painted.as_mut() {
+                    painted.pieces = pieces;
+                }
+            }
+            return;
+        }
         page.step(resting, settled, pose, &p.canvas, || {
-            let shown = lag::Shown {
-                rgba: &ring.slots[slot?].pixels,
-                width,
-                height,
-                labels,
-                code: region.code,
-                region: region.rect,
-                occlusions: raw.occlusions.as_deref().unwrap_or(&[]),
-                noise,
-            };
-            Some(lag::Rested::capture(&shown, pose))
+            Some(lag::Page::capture(&shown(slot?), pose))
         });
     }
 
@@ -2011,11 +1993,20 @@ mod tests;
 /// with its pose, canvas and pieces.
 #[derive(Default)]
 struct PageAtRest {
-    candidate: Option<((i64, i64), String, lag::Rested)>,
-    reference: Option<((i64, i64), String, lag::Rested)>,
+    candidate: Option<((i64, i64), String, lag::Page)>,
+    reference: Option<((i64, i64), String, lag::Page)>,
     /// Whether the current rest has been captured.
     taken: bool,
     painted: Option<Painted>,
+    /// From the region's first deformed frame on the reference's canvas on: every frame of the region there is tracked
+    /// on the reference, which grows by what they show ([`PageAtRest::track`]) instead of being taken again at a rest.
+    tracking: bool,
+    /// The last tracked frame's bubbles, in canvas rows at its pose: (top, rows, offset) ([`lag::track`]).
+    previous: Vec<(i64, i64, i32)>,
+    /// Whether the current rest has been taken into the page while tracked.
+    rest_taken: bool,
+    /// Whether a frame since the region last settled was torn ([`lag::track_torn`]).
+    torn: bool,
 }
 
 /// The last frame a moving region painted: its index, pose, canvas and pieces.
@@ -2038,7 +2029,7 @@ impl PageAtRest {
         settled: bool,
         pose: (i64, i64),
         canvas: &str,
-        capture: impl FnOnce() -> Option<lag::Rested>,
+        capture: impl FnOnce() -> Option<lag::Page>,
     ) {
         if !resting {
             (self.candidate, self.taken) = (None, false);
@@ -2051,7 +2042,107 @@ impl PageAtRest {
         if settled {
             if let Some(c) = self.candidate.take() {
                 self.reference = Some(c);
+                (self.tracking, self.rest_taken, self.torn) = (false, false, false);
+                self.previous.clear();
             }
         }
+    }
+
+    /// The bytes its pages hold ([`lag::Page::bytes`]).
+    fn bytes(&self) -> usize {
+        [&self.candidate, &self.reference]
+            .into_iter()
+            .flatten()
+            .map(|(_, _, page)| page.bytes())
+            .sum()
+    }
+
+    /// Whether the reference is on `canvas`.
+    fn on(&self, canvas: &str) -> bool {
+        self.reference.as_ref().is_some_and(|(_, c, _)| c == canvas)
+    }
+
+    /// Whether the page takes what a tracked frame shows ([`lag::Page::extend`]): not from a `torn` frame
+    /// ([`lag::track_torn`]), nor from any frame after one until the region has `settled`, whether or not that rest
+    /// matched the page (springy-thread's last rest starts past the page's end).
+    fn takes(&mut self, torn: bool, settled: bool) -> bool {
+        if settled {
+            self.torn = false;
+        }
+        self.torn |= torn;
+        !self.torn
+    }
+
+    /// Tracks a frame of the region at `pose` on the reference ([`lag::track`]): its pieces, and the pixels of the bubbles
+    /// it found on the page that show, where its pieces paint them ([`lag::landed`]), what the page held before this
+    /// frame ([`lag::confirmed`]), as runs. Pixels the frame
+    /// adds to the page are not among them: held against the page after that, they matched themselves (review of PR
+    /// #13: a card the rest showed the top of, its lower rows and the scroll indicator over them on screen for the first
+    /// time, all marked consistent). A frame whose rows stood still for two steps (`settled`) is the page at rest:
+    /// it moves as one ([`lag::rest_offset`]) and replaces the page's rows the first time ([`lag::Page::rest`]). Any other
+    /// frame adds what the page lacks, as its pieces put it back ([`lag::Page::extend`]), until a frame is torn
+    /// ([`lag::track_torn`]): its rows lag in bands, not as its bubbles, and so may the frames around it by less than a
+    /// strip tells apart (springy-thread frames 9 and 11, a row or two off, which then moved the rigid frames 42–47), so
+    /// the page takes nothing more until the region settles ([`PageAtRest::takes`]). Each frame's bubbles are where the
+    /// next one is looked for.
+    fn track(
+        &mut self,
+        shown: &lag::Shown,
+        pose: (i64, i64),
+        settled: bool,
+    ) -> (Vec<lag::Piece>, Vec<(i64, i64, i64)>) {
+        let Some((_, _, page)) = self.reference.as_ref() else {
+            return (Vec::new(), Vec::new());
+        };
+        let lag::Tracked {
+            placed,
+            pieces,
+            torn,
+        } = lag::track_torn(shown, pose, page, &self.previous);
+        let takes = self.takes(torn, settled);
+        let Some((_, _, page)) = self.reference.as_mut() else {
+            return (Vec::new(), Vec::new());
+        };
+        let r = shown.region;
+        let (y0, y1) = (
+            (r.y.ceil() as i64).max(0),
+            ((r.y + r.height).floor() as i64).min(shown.height as i64),
+        );
+        let rigid = settled
+            .then(|| lag::rest_offset(shown, page, pose, &placed))
+            .flatten();
+        if let Some(d) = rigid {
+            if !self.rest_taken {
+                page.rest(shown, pose, d);
+                self.rest_taken = true;
+            }
+            self.previous = vec![(y0 + pose.1, y1 - y0, d)];
+            let pieces = (d != 0)
+                .then_some(lag::Piece {
+                    top: y0,
+                    rows: y1 - y0,
+                    dy: d,
+                })
+                .into_iter()
+                .collect();
+            return (pieces, Vec::new());
+        }
+        let found: Vec<(i64, i64, i32)> = placed
+            .iter()
+            .filter(|p| p.found != lag::Found::Placed)
+            .map(|p| (p.top, p.rows, p.dy))
+            .collect();
+        // Held to the page where the frame paints them: render moves the rows, and the mask with them, by these pieces.
+        let (ry0, ry1) = (r.y.ceil() as i64, (r.y + r.height).floor() as i64);
+        let painted = lag::landed(&found, &lag::source_rows(&pieces, ry0, ry1), ry0);
+        let confirmed = lag::confirmed(shown, pose, &page.trusted(), &painted);
+        if takes {
+            page.extend_by(shown, pose, &placed, &pieces);
+        }
+        self.previous = placed
+            .iter()
+            .map(|p| (p.top + pose.1, p.rows, p.dy))
+            .collect();
+        (pieces, confirmed)
     }
 }

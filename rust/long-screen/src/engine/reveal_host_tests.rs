@@ -431,7 +431,7 @@ fn trailing(k: usize) -> (usize, bool) {
 }
 
 // im_1130_b canvas row ~2200: past what the opening rest showed, only frames whose rows trailed show the page, and the
-// render puts their trailing rows back where the rest showed them (`kernels::lag::bubbles`). Failure cases: the reveal
+// render puts their trailing rows back where the rest showed them (`kernels::lag::pieces_of`). Failure cases: the reveal
 // rewriting those blocks from the frames at their poses, as if their rows were in place; a piece's view written at the
 // decision's pose; the rows outside the piece written at the piece's.
 #[test]

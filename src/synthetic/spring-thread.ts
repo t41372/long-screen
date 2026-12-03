@@ -231,11 +231,11 @@ export function springThread(kind: 'flick' | 'drag' | 'carry' | 'turn', moving =
     })),
     frames: constantFrames(g.scroll.length, 60),
     settings: { analysisSize: 240 },
-    // Measured, not targets: the poses chained through steps no translation explains leave the rest after the spring 1–3
-    // rows from the rest before it, and the cells the two rests share are torn where they meet (docs/ARCHITECTURE.md
-    // §七 "弹簧滞后"). The carry's cells below the opening rest's edge, seen only while it springs, come out torn (9 of
-    // 22) or up to 35 rows from their neighbours' distance, and its final rest 72 rows from where the poses started. The
-    // turn's cells come out torn (4 of 13) or up to 42 rows from their neighbours' distance.
+    // Measured, not targets (docs/ARCHITECTURE.md §七 "弹簧滞后"): a cell the frames placed when they first showed it, a
+    // few rows from where the rest after the spring shows it, keeps a few corner pixels the frames before painted (the
+    // flick's cells 7, 8 and 10); the carry's cells never seen at rest sit where the frames that first showed them put
+    // them, up to 10 rows from their neighbours' distance, and its final rest 72 rows from where the poses started. The
+    // turn's top cells, never seen at rest, sit up to 11 rows from their neighbours' distance (cells 17 and 18 torn).
     expect: {
       fragments: { body: 0 },
       // The carry's cells below the opening rest's edge are seen only while the thread springs: the video never shows how
@@ -251,12 +251,12 @@ export function springThread(kind: 'flick' | 'drag' | 'carry' | 'turn', moving =
       ...(moving
         ? { maxMissing: 540, maxMismatched: 89301, maxBrokenCells: 3, maxStray: 213064, maxCellGap: 2 }
         : kind === 'flick'
-        ? { maxMissing: 540, maxMismatched: 46288, maxBrokenCells: 3, maxStray: 212076, maxCellGap: 3 }
+        ? { maxMissing: 540, maxMismatched: 138, maxBrokenCells: 3, maxStray: 83490 }
         : kind === 'drag'
-        ? { maxMissing: 1080, maxMismatched: 29342, maxProvisional: 1145, maxBrokenCells: 1, maxStray: 115166 }
+        ? { maxMissing: 1080, maxMismatched: 4615, maxStray: 53030 }
         : kind === 'carry'
-        ? { maxMismatched: 292027, maxInvented: 38880, maxBrokenCells: 9, maxStray: 275887, maxCellGap: 35 }
-        : { maxMissing: 1080, maxMismatched: 94513, maxProvisional: 2268, maxBrokenCells: 4, maxStray: 189219, maxCellGap: 42 }),
+        ? { maxMismatched: 172126, maxInvented: 38880, maxBrokenCells: 1, maxStray: 36276, maxCellGap: 10 }
+        : { maxMissing: 1080, maxMismatched: 15942, maxBrokenCells: 2, maxStray: 71013, maxCellGap: 11 }),
       diagnostics: { present: [], absent: ['UNPLACED_FRAGMENT', 'SCALE_CHANGE_FRAGMENT', 'PROCESSING_ERROR'] },
     },
   };
