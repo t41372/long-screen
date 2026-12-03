@@ -123,6 +123,11 @@ const BYTES_PER_PIXEL: f64 = 4.3;
 pub struct TileCache {
     size: usize,
     max_tiles: u64,
+    /// The budget [`TileCache::configure_budget`] set, `memory_mb` and the bytes reserved, for what the pass holds as
+    /// it goes ([`TileCache::hold`]); `None` under the constructor's share or a test's fixed limit.
+    budget: Option<(f64, f64)>,
+    /// The fewest tiles the limit may fall to: two, or what one frame paints ([`TileCache::ensure_footprint`]).
+    floor: u64,
     tiles: HashMap<u32, Tile>,
     by_key: HashMap<TileKey, u32>,
     clock: u64,
@@ -142,6 +147,8 @@ impl TileCache {
         Ok(Self {
             size,
             max_tiles,
+            budget: None,
+            floor: 2,
             tiles: HashMap::new(),
             by_key: HashMap::new(),
             clock: 0,
@@ -158,9 +165,10 @@ impl TileCache {
         self.max_tiles
     }
 
-    /// Overrides the limit (tests use small fixed caches).
+    /// Overrides the limit (tests use small fixed caches), which what the pass holds then leaves alone.
     pub fn set_max_tiles(&mut self, max_tiles: u64) {
         self.max_tiles = max_tiles;
+        self.budget = None;
     }
 
     pub fn stats(&self) -> TileCacheStats {
@@ -177,9 +185,24 @@ impl TileCache {
 
     /// Rebalances the same budget between passes: 80% of what `reserved_bytes` leaves of `memory_mb`.
     pub fn configure_budget(&mut self, memory_mb: f64, reserved_bytes: f64) {
+        (self.budget, self.floor) = (Some((memory_mb, reserved_bytes)), 2);
+        self.max_tiles = self.fit(memory_mb, reserved_bytes);
+    }
+
+    /// The tiles 80% of what `reserved_bytes` leaves of `memory_mb` holds, at least two.
+    fn fit(&self, memory_mb: f64, reserved_bytes: f64) -> u64 {
         let available = (memory_mb * 1024.0 * 1024.0 - reserved_bytes).max(0.0);
         let per_tile = (self.size * self.size) as f64 * BYTES_PER_PIXEL;
-        self.max_tiles = ((available * 0.8 / per_tile).floor() as u64).max(2);
+        ((available * 0.8 / per_tile).floor() as u64).max(2)
+    }
+
+    /// Takes `bytes` the pass now holds besides the tiles and the reserve off the budget (the render pass's pages of
+    /// springing threads, which grow and go as it runs), down to the floor. Lowering the limit evicts nothing at once:
+    /// [`TileCache::victim`] gives tiles up until the cache is under it.
+    pub fn hold(&mut self, bytes: f64) {
+        if let Some((memory_mb, reserved)) = self.budget {
+            self.max_tiles = self.fit(memory_mb, reserved + bytes).max(self.floor);
+        }
     }
 
     /// Tiles a `width`×`height` area can touch at any integer pose (a partial tile on each side).
@@ -197,6 +220,7 @@ impl TileCache {
             .map(|&(w, h)| self.footprint(w, h))
             .sum::<u64>()
             + 2;
+        self.floor = self.floor.max(needed);
         if self.max_tiles >= needed {
             return 0;
         }
@@ -377,6 +401,28 @@ mod tests {
         assert_eq!(cache.max_tiles(), 15);
         assert_eq!(cache.ensure_footprint(&[(100.0, 100.0)]), 0);
         assert_eq!(cache.max_tiles(), 15);
+    }
+
+    // The page a springing thread is tracked on held memory the budget never saw. What the pass holds besides the tiles
+    // comes off what the budget leaves them as it grows and shrinks. Failure cases: the limit not lowered by what is
+    // held; lowered below what one frame paints; not given back when the pass lets go; a test's fixed limit moved.
+    #[test]
+    fn what_the_pass_holds_comes_off_the_tiles_down_to_the_footprint() {
+        let mut cache = TileCache::new(512, 128.0).unwrap();
+        cache.configure_budget(256.0, 100.0 * 1024.0 * 1024.0);
+        assert_eq!(cache.ensure_footprint(&[(1000.0, 600.0)]), 0);
+        assert_eq!(cache.max_tiles(), 116);
+        // floor((256 MiB − 100 MiB − 40 MiB) × 0.8 / (512² × 4.3)).
+        cache.hold(40.0 * 1024.0 * 1024.0);
+        assert_eq!(cache.max_tiles(), 86);
+        // Past the budget: what one frame paints, 3×3 tiles plus 2.
+        cache.hold(200.0 * 1024.0 * 1024.0);
+        assert_eq!(cache.max_tiles(), 11);
+        cache.hold(0.0);
+        assert_eq!(cache.max_tiles(), 116);
+        cache.set_max_tiles(4);
+        cache.hold(40.0 * 1024.0 * 1024.0);
+        assert_eq!(cache.max_tiles(), 4);
     }
 
     #[test]

@@ -66,7 +66,7 @@ worldY = tileY * tileSize + inTileY
 
 ## 帧记录
 
-`observations.jsonl` 每行包括零基 frame、秒 time，以及每个层的 canvasId、最终 placement、addedPixels、conflictPixels、uncertainPixels。placement 的 `occlusions`（屏幕坐标矩形，其中的像素没有合成）除了吸附遮挡带，还包括弹性越界时越过页面边缘的那几行底色（docs/ARCHITECTURE.md §七「弹性越界」）；只在有时出现。准确解码模式消费每个可解码的视频 observation；seek 模式是采样观察，并不是原视频帧索引。时间戳保留容器意义，fMP4 第一帧可能非零。
+`observations.jsonl` 每行包括零基 frame、秒 time，以及每个层的 canvasId、最终 placement、addedPixels、conflictPixels、uncertainPixels。placement 的 `occlusions`（屏幕坐标矩形，其中的像素没有合成）除了吸附遮挡带，还包括弹性越界时越过页面边缘的那几行底色（docs/ARCHITECTURE.md §七「弹性越界」）；只在有时出现。层的区域在这一帧里各行不在原位时（聊天气泡跟着手指像弹簧一样滞后，docs/ARCHITECTURE.md §七「弹簧滞后」），这一层的决定带 `deformed: true`，已知时还带 `lastRest`：各行离开原位之前最后一次静止的零基帧；渲染把其中一部分行放回停稳时的位置时，还带 `pieces`：`[{top, rows, dy}]`，从屏幕行 `top` 起的 `rows` 行（一个气泡和挂在它上面的东西，到两侧的背景行为止）按放置再下移 `dy` 行合成（负数为上移）；块离开的 `|dy|` 行重复块那一侧紧邻的背景行，在区域边缘则不合成；其余的行按放置合成。对话串追踪中，各行停住以后的决定不带 `deformed` 也可能带 `pieces`：多半是一块覆盖整个区域（再次停稳，整个区域按页面给的偏移放回），也有按气泡放回的几块。三者也只在有时出现。准确解码模式消费每个可解码的视频 observation；seek 模式是采样观察，并不是原视频帧索引。时间戳保留容器意义，fMP4 第一帧可能非零。
 
 `analysis.jsonl` 有降采样运动场、假设、置信、zoom 检测等；它不是原始全尺寸画面，也不含每个特征点的 256-bit BRIEF 描述子（那些只在处理期间存在于 `scan-features/<frame>`，供回访检索用，解完即删，不进导出）。原文件既未包含，也未做强哈希绑定。
 

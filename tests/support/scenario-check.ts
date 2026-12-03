@@ -9,7 +9,7 @@ import type { Settings } from '../../src/types.ts';
  *  ('fixture', not in SCENARIO_NAMES). registerShard() below derives each shard from this single list, so it and
  *  scripts/fingerprint-scenarios.ts always traverse exactly the same set in the same order. */
 export const SCENARIO_CATALOGUE: readonly string[] = [...SCENARIO_NAMES, 'fixture'];
-import { type FragmentReport, type TruthReport, verifyTruth } from '../../src/synthetic/verify.ts';
+import { type CellReport, type FragmentReport, type TruthReport, verifyCells, verifyTruth } from '../../src/synthetic/verify.ts';
 import { type RunResult, runScenario, verifyCanvasAccounting, verifyFixed, verifyFramedChrome, verifyLayer } from './run.ts';
 export interface ScenarioReport {
   name: string;
@@ -41,6 +41,8 @@ export interface ScenarioReport {
       fragmentReports: FragmentReport[];
       /** `verifyTruth`: the main canvas against the scenario alone, not the engine's atlas. */
       truth: TruthReport;
+      /** `verifyCells`, for a layer that declares `cells`. */
+      cells?: CellReport;
     }
   >;
   fixed: Record<string, { mismatched: number; conflicts: number; covered: number; learned?: false }>;
@@ -60,7 +62,11 @@ export interface ScenarioReport {
  *    strip (toolbar-collapse and toolbar-returns at the left edge, glass-tab-bar at both, panes at each pane's inner
  *    edge); map-pan-chips and
  *    map-sheet-corners (areas of the map); header-lag-collapse (44 rows above the page); phone and thumb-beside-margin
- *    (a corner near the bottom right). */
+ *    (a corner near the bottom right); spring-thread-flick, spring-thread-flick-moving and spring-thread-drag (3, 3 and 8 whole rows' worth, measured
+ *    with the poses that drift through the spring: docs/ARCHITECTURE.md §七 "弹簧滞后"); spring-thread-carry invents 72
+ *    whole rows past the page's end, where its final rest is placed by a pose 72 rows off; spring-thread-turn misses 51
+ *    whole rows at its top, which the frame furthest back shows only with its top cell lagging 38 rows, under a pose 13
+ *    rows off, and no other frame shows, and 9 at the page's end. */
 export const TRUTH_RATCHETS: Record<string, Record<string, { missing?: number; invented?: number }>> = {
   'panes': { left: { missing: 13600 }, right: { missing: 15560 } },
   'phone': { body: { missing: 7153, invented: 538 } },
@@ -78,6 +84,22 @@ export const TRUTH_RATCHETS: Record<string, Record<string, { missing?: number; i
   'narrow-glass-capsule': { answer: { missing: 34304 } },
   'bounced-glass-footer': { answer: { missing: 30912 } },
   'settled-glass-thread': { answer: { missing: 36864 } },
+  'spring-thread-flick': { body: { missing: 1620 } },
+  'spring-thread-drag': { body: { missing: 4320 } },
+  'spring-thread-flick-moving': { body: { missing: 1620 } },
+  'spring-thread-carry': { body: { invented: 38880 } },
+  'spring-thread-turn': { body: { missing: 32400 } },
+};
+/** Rows at the top or bottom of a canvas's bounds that no tile covers (`verifyCanvasAccounting`'s `blank`), where they
+ *  are known today: ratchets, measured on 2026-12-03, that only move down. The page region's rect starts at row 18, but
+ *  its first ownership epoch leaves rows 18–96 to the bar, and the page canvas's top is the first frame: its first 78
+ *  rows are never painted. The fixed strip the learner gives the 20 px column at the left edge (`TRUTH_RATCHETS`)
+ *  starts at row 18 too, under the bar in every frame: its first 30. The framed print covers both with the bar's band.
+ *  A follow-up. */
+export const BLANK_EDGE_RATCHETS: Record<string, Record<string, number>> = {
+  'toolbar-collapse': { 'layer-0-part-0': 78, 'layer-2-part-0': 30 },
+  'light-toolbar-collapse': { 'layer-0-part-0': 78 },
+  'toolbar-returns': { 'layer-0-part-0': 78, 'layer-2-part-0': 30 },
 };
 /** Runs a named scenario through the real engine and asserts its ground-truth invariants. */
 export async function checkScenario(name: string, settings: Partial<Settings> = {}): Promise<ScenarioReport> {
@@ -185,6 +207,11 @@ async function checkResult(name: string, scenario: Scenario, result: RunResult):
       canvas.observedPixels,
       `${name}/${canvas.id}: recomputed covered pixels ${a.countedPixels} vs observedPixels ${canvas.observedPixels}`,
     );
+    const allowed = BLANK_EDGE_RATCHETS[name]?.[canvas.id] ?? 0;
+    assert(
+      Math.max(...a.blank) <= allowed,
+      `${name}/${canvas.id}: ${a.blank[0]} rows at the top and ${a.blank[1]} at the bottom of the canvas's bounds that nothing painted`,
+    );
   }
   const report: ScenarioReport = {
     name,
@@ -229,6 +256,20 @@ async function checkResult(name: string, scenario: Scenario, result: RunResult):
       fragmentReports: v.fragmentReports,
       truth,
     };
+    if (layer.cells) {
+      const cells = await verifyCells(result, layer);
+      report.layers[layer.id].cells = cells;
+      assert(
+        cells.cells - cells.intact <= (e.maxBrokenCells ?? 0),
+        `${name}/${layer.id}: ${cells.cells - cells.intact} of ${cells.cells} cells are not whole on the canvas (${cells.broken})`,
+      );
+      assert(cells.stray <= (e.maxStray ?? 0), `${name}/${layer.id}: ${cells.stray} stray pixels outside whole cells`);
+      assert(
+        cells.doubled.length <= (e.maxDoubledCells ?? 0),
+        `${name}/${layer.id}: ${cells.doubled.length} cells shown twice (${cells.doubled})`,
+      );
+      assert(cells.maxGap <= (e.maxCellGap ?? 0), `${name}/${layer.id}: neighbouring cells ${cells.maxGap} rows apart from the truth`);
+    }
     if (e.bounds) {
       assertEquals(v.mainCanvas.bounds, e.bounds, `${name}/${layer.id}: main canvas bounds`);
     }
@@ -251,7 +292,9 @@ async function checkResult(name: string, scenario: Scenario, result: RunResult):
         `${name}: the scenario is meant to be ambiguous; if it is now solved, promote it to an exact test`,
       );
     } else if (e.limitation) {
-      assert(v.mismatched < v.covered * .1 && v.invented < v.covered * .1, `${name}: known limitation exceeded 10% wrong pixels`);
+      if (e.limitation !== 'cells') {
+        assert(v.mismatched < v.covered * .1 && v.invented < v.covered * .1, `${name}: known limitation exceeded 10% wrong pixels`);
+      }
     } else {
       assertEquals(v.invented, 0, `${name}/${layer.id}: pixels painted outside any observed viewport`);
       assertEquals(v.missing, 0, `${name}/${layer.id}: observed pixels missing from the canvas`);
@@ -324,7 +367,7 @@ async function checkResult(name: string, scenario: Scenario, result: RunResult):
       assert(f.covered > 0, `${name}/${layer.id}/${f.canvasId}: fragment covers no pixels`);
       if (e.limitation) {
         assert(
-          f.mismatched < f.covered * .1 && f.invented < f.covered * .1,
+          e.limitation === 'cells' || (f.mismatched < f.covered * .1 && f.invented < f.covered * .1),
           `${name}/${f.canvasId}: known limitation exceeded 10% wrong pixels`,
         );
       } else if (!e.ambiguousPeriod) {

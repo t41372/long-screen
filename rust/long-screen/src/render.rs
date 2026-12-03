@@ -459,6 +459,23 @@ impl Pass {
                             if d.reused_exact_observation {
                                 row.set("reusedExactObservation", true);
                             }
+                            if d.deformed {
+                                row.set("deformed", true);
+                            }
+                            if let Some(frame) = d.last_rest {
+                                row.set("lastRest", frame);
+                            }
+                            if !d.pieces.is_empty() {
+                                let pieces = d.pieces.iter().map(|p| {
+                                    Js::Obj(
+                                        Obj::new()
+                                            .with("top", p.top as f64)
+                                            .with("rows", p.rows as f64)
+                                            .with("dy", p.dy as f64),
+                                    )
+                                });
+                                row.set("pieces", Js::Arr(pieces.collect()));
+                            }
                             Js::Obj(row)
                         })
                         .collect();

@@ -127,10 +127,8 @@ export function springyThread(): Scenario {
     settings: { analysisSize: 240 },
     expect: {
       fragments: { body: 0 },
-      // Four moving observations use different row phases. The rendered canvas still covers
-      // the exact viewport union. Of its 1,085,940 pixels, 115 retain a warped observation.
-      limitation: true,
-      maxMismatched: 115,
+      // Four moving observations use different row phases. Before frames whose rows are out of their places were told
+      // apart (docs/ARCHITECTURE.md §七 "弹簧滞后"), 115 of the canvas's 1,085,940 pixels kept a warped observation.
       maxError: 3,
       status: 'complete',
       factor: 5,

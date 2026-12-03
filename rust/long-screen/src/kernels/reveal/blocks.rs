@@ -399,11 +399,11 @@ pub(super) fn contradicts(
 
 /// At a rest at the page's edge, whether a context block's difference from its consensus (`sig` against `reference`) is
 /// the page's settled state rather than something over it: the rest's first frame already showed it (`first`, that
-/// frame's view of the block; `None` for a frame that did not stand still), differing from the consensus and not from
-/// `sig`, and the block's latest view in the recording (`latest`) still does. The consensus at an edge is mostly the
-/// spring's frames, so the page at rest may differ from it all through the rest; a bubble or a hover underline appears
-/// after the page stops, or goes before the recording leaves the block, and a pointer there when the page stopped moves
-/// within it (any difference at the first frame once passed).
+/// frame's view of the block, as the page at rest shows it; `None` for a frame that did not stand still), differing
+/// from the consensus and not from `sig`, and the block's latest view in the recording (`latest`) still does. The
+/// consensus at an edge is mostly the spring's frames, so the page at rest may differ from it all through the rest; a
+/// bubble or a hover underline appears after the page stops, or goes before the recording leaves the block, and a
+/// pointer there when the page stopped moves within it (any difference at the first frame once passed).
 fn settled_at_rest(
     sig: &BlockSignature,
     reference: &[[u8; 3]],
@@ -422,8 +422,8 @@ pub struct Rest<'a> {
     /// The sides ([`crate::kernels::overscroll::SIDES`] order: top, bottom, left, right) at which the frame's pose
     /// rests at its page's edge.
     pub sides: [bool; 4],
-    /// The first frame of the still run the voting frame ends, when the run rests at an edge and lasted two frames
-    /// or more.
+    /// The first frame of the still run the voting frame ends, as the page at rest shows it, when the run rests at an
+    /// edge and lasted two frames or more.
     pub first: Option<&'a Frame<'a>>,
 }
 
@@ -760,6 +760,9 @@ pub struct BlockWrite {
     pub kind: Kind,
     /// The pixels to copy, one bit per column of each row (bit `x` for column `x`); `None` copies the whole block.
     pub rows: Option<[u16; BLOCK]>,
+    /// For a frame voting with its pieces put back (`run::remap`): per row of the block, how many rows further down the
+    /// frame that row is read; `None` reads the block's rows in order.
+    pub shift: Option<[i16; BLOCK]>,
 }
 
 /// A block written at the end: RGBA with alpha 0 on pixels that keep the compositor's value.
@@ -1072,6 +1075,7 @@ impl Output {
                 frame: frame_index,
                 kind,
                 rows: None,
+                shift: None,
             }
         };
         // The pixels of block `b` the footprint owns on screen, one bit per column of each row.

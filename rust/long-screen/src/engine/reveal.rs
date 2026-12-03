@@ -32,6 +32,7 @@
 use crate::engine::diagnostic::{Diagnostic, Severity, Value};
 use crate::engine::tiles::{Tile, TileCache, TileKey, QUALITY_BLOCK};
 use crate::kernels::geometry::{js_round, Rect};
+use crate::kernels::lag::Piece;
 use crate::kernels::reveal::blocks::{BlockWrite, Deferred, Kind};
 use crate::kernels::reveal::run::{admitted, canvas_bytes, layer_bytes, Decision, Reveal};
 use crate::kernels::reveal::CanvasView;
@@ -73,6 +74,12 @@ pub struct ObservedDecision {
     pub skip: bool,
     pub skipped: bool,
     pub occlusions: Vec<Rect>,
+    /// The region's rows were out of their places (`deformed` on the decision): see [`Decision::deformed`].
+    pub deformed: bool,
+    /// `lastRest` on the decision: see [`Decision::last_rest`].
+    pub last_rest: Option<u32>,
+    /// `pieces` on the decision: see [`Decision::pieces`].
+    pub pieces: Vec<Piece>,
 }
 
 /// What a [`Step::NeedMemory`] is for: every canvas and layer with the decoded frames, or the write pass's per-pixel
@@ -216,6 +223,10 @@ fn write_block<'a>(
     let settled = matches!(kind, Kind::Coherent | Kind::Component | Kind::Edge);
     let whole = !matches!(pixels, Pixels::Rows(_));
     for r in 0..QUALITY_BLOCK {
+        // A row with nothing to copy is not read: it may lie past the frame's last row.
+        if matches!(pixels, Pixels::Rows(rows) if rows[r] == 0) {
+            continue;
+        }
         let src = row(r);
         let p = (ly + r) * size + lx;
         if matches!(pixels, Pixels::Whole) {
@@ -512,6 +523,12 @@ impl RevealSession {
                     x: js_round(d.x) as i64,
                     y: js_round(d.y) as i64,
                     occlusions,
+                    deformed: d.deformed,
+                    last_rest: d.last_rest,
+                    pieces: d.pieces.clone(),
+                    at_rest: false,
+                    reference: false,
+                    sprung: false,
                 },
                 d.skipped,
             ));
@@ -669,7 +686,7 @@ impl RevealSession {
             let tile = cache.get_mut(id).unwrap();
             for wr in &copies.groups[copies.at].1 {
                 let (_, _, lx, ly) = block_tile(wr.gx, wr.gy, size);
-                let (sx, sy) = (wr.sx as usize, wr.sy as usize);
+                let (sx, sy, shift) = (wr.sx as usize, wr.sy, wr.shift);
                 write_block(
                     tile,
                     size,
@@ -677,7 +694,8 @@ impl RevealSession {
                     wr.frame,
                     wr.kind,
                     |row| {
-                        let at = ((sy + row) * w + sx) * 4;
+                        let y = sy + row as i64 + shift.map_or(0, |s| s[row] as i64);
+                        let at = (y as usize * w + sx) * 4;
                         &source[at..at + QUALITY_BLOCK * 4]
                     },
                     wr.rows.map_or(Pixels::Whole, Pixels::Rows),
@@ -975,6 +993,7 @@ impl RevealSession {
         }
         if let Some(run) = self.run.as_mut() {
             run.page_edges(&plans);
+            run.rest_canvases(&mut plans);
         }
         self.plans = plans;
     }

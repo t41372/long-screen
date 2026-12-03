@@ -733,3 +733,178 @@ fn owned_pixels_follow_the_atlas_in_effect() {
     assert_eq!(region.owned_at(39), 100.0);
     assert_eq!(region.owned_at(40), 80.0);
 }
+
+/// A capture of a tiny frame, for [`PageAtRest`] to hold, its page starting at row `id`.
+fn tiny_rest(id: i64) -> lag::Page {
+    lag::Page::capture(
+        &lag::Shown {
+            rgba: &[0; 16],
+            width: 2,
+            height: 2,
+            labels: &[0; 4],
+            code: 0,
+            region: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 2.0,
+                height: 2.0,
+            },
+            occlusions: &[],
+            noise: 0.0,
+        },
+        (0, id),
+    )
+}
+
+// im_1130_b frames 31–32 repeat while the bubbles are still apart: the page a springing region is registered on is a
+// frame whose rows stood still for two steps, the last such rest. Failure cases: a frame that stood still for one step
+// and then moved taken as the reference; a capture from an earlier rest promoted when the region settles where the
+// reference already shows the page; a new rest, elsewhere or where the reference was taken (a link preview may have
+// loaded in between), not replacing the reference; a capture taken again on every step of one rest.
+#[test]
+fn the_page_at_rest_is_a_frame_whose_rows_stood_still_for_two_steps() {
+    let mut page = PageAtRest::default();
+    let mut captures = 0;
+    // Each capture is told apart by the row its page starts at: its number.
+    let mut step = |page: &mut PageAtRest, (resting, settled): (bool, bool), y: i64| {
+        page.step(resting, settled, (0, y), "c", || {
+            captures += 1;
+            Some(tiny_rest(captures))
+        })
+    };
+    let at = |page: &PageAtRest| {
+        page.reference
+            .as_ref()
+            .map(|(p, _, r)| (p.1, r.trusted().y0))
+    };
+    // One still step at 40, then the rows move.
+    step(&mut page, (true, false), 40);
+    step(&mut page, (false, false), 52);
+    assert_eq!(at(&page), None);
+    // Two still steps at 0.
+    step(&mut page, (true, false), 0);
+    step(&mut page, (true, true), 0);
+    assert_eq!(at(&page), Some((0, 2)));
+    // One still step at 30, a move, and a rest of two steps back at 0.
+    step(&mut page, (false, false), 30);
+    step(&mut page, (true, false), 30);
+    step(&mut page, (false, false), 0);
+    step(&mut page, (true, false), 0);
+    step(&mut page, (true, true), 0);
+    assert_eq!(at(&page), Some((0, 4)));
+    // A rest of three steps at 90.
+    step(&mut page, (false, false), 90);
+    step(&mut page, (true, false), 90);
+    step(&mut page, (true, true), 90);
+    step(&mut page, (true, true), 90);
+    assert_eq!(at(&page), Some((90, 5)));
+    // At 40, at 0, at 30, at 0 and at 90: one capture per rest.
+    assert_eq!(captures, 5);
+}
+
+// springy-thread frames 8–11: rows lag in bands; frame 8 cut a card and put the rows of it the page lacked 10 rows off,
+// and frames 9 and 11 lag by less than strips tell apart. Failure cases: the page taking a torn frame; taking the frames
+// after it before the region settles; never taking a frame again after a settle whose rest matched nothing on the page
+// (springy's last rest starts 45 rows past the page's end).
+#[test]
+fn the_page_takes_nothing_from_a_torn_frame_until_the_region_settles() {
+    let mut page = PageAtRest::default();
+    assert!(page.takes(false, false));
+    assert!(!page.takes(true, false));
+    assert!(!page.takes(false, false));
+    assert!(page.takes(false, true));
+    assert!(page.takes(false, false));
+}
+
+// A card the rest showed the top of springs into view, its lower rows on screen for the first time, under the scroll
+// indicator. The frame adds those rows to the page; held against the page after that, they matched themselves,
+// indicator and all, and were marked consistent. Failure cases: a row the page lacked before the frame marked
+// consistent; the indicator marked; the rows the page had, off the indicator, not marked.
+#[test]
+fn a_tracked_frame_is_held_only_to_what_the_page_had_before_it() {
+    use crate::kernels::lag::tests as frames;
+    let (w, h) = (frames::W, frames::H);
+    let rest = frames::thread();
+    let mut page = PageAtRest::default();
+    // At rest at scroll 0, the page's rows 0..280: of cell 2 (page rows 270..370), its first 10.
+    for settled in [false, true] {
+        page.step(true, settled, (0, 0), "c", || {
+            Some(frames::page_of(&rest, 0, 0, 280))
+        });
+    }
+    page.tracking = true;
+    // At scroll 30 with cell 2 lagging 5 rows: on screen rows 245..345, the rows the page had on 245..255.
+    let mut moving = rest.clone();
+    moving[2].dy = 5;
+    let mut rgba = frames::screen(&moving, 30);
+    for y in 0..h {
+        for x in w - 5..w - 3 {
+            rgba[(y * w + x) * 4..(y * w + x) * 4 + 3].copy_from_slice(&[120, 120, 120]);
+        }
+    }
+    let blank = vec![0u8; w * h];
+    let shown = frames::shown_at(&rgba, &blank);
+    let (_, confirmed) = page.track(&shown, (0, 30), false);
+    let mut mask = vec![0u8; w * h];
+    lag::mark(&confirmed, w, &mut mask);
+    let at = |x: usize, y: usize| mask[y * w + x];
+    let lacked: usize = (255..345)
+        .map(|y| (0..w).filter(|&x| at(x, y) == 1).count())
+        .sum();
+    assert_eq!(lacked, 0, "pixels the page lacked marked consistent");
+    assert!(
+        (255..345).all(|y| at(w - 4, y) == 0),
+        "the indicator marked"
+    );
+    assert!((245..255).all(|y| at(50, y) == 1 && at(w - 4, y) == 0));
+    // Cell 1 (page rows 130..250), at its place: on screen rows 100..220.
+    assert!((100..220).all(|y| at(50, y) == 1));
+}
+
+// A bubble lags 4 rows with one row of background between it and the next bubble, which does not lag. Put back, it
+// would leave rows that no row of background can fill, so no piece moves it and the frame paints it where it shows it;
+// its rows still matched the page 4 rows lower and were marked consistent, at a place that shows other rows of the
+// page. Failure cases: a pixel marked consistent that, where the frame paints it, is not the page's; the bubble at its
+// place, or the one a piece moved, not marked.
+#[test]
+fn a_pixel_is_held_to_the_page_only_where_the_frame_paints_it() {
+    use crate::kernels::lag::tests as frames;
+    let (w, h) = (frames::W, frames::H);
+    let rest = vec![
+        frames::cell(36, 80, 1),
+        frames::cell(121, 80, 2),
+        frames::cell(260, 80, 3),
+    ];
+    let at_rest = frames::screen(&rest, 0);
+    let mut page = PageAtRest::default();
+    for settled in [false, true] {
+        page.step(true, settled, (0, 0), "c", || {
+            Some(frames::page_of(&rest, 0, 0, h as i64))
+        });
+    }
+    page.tracking = true;
+    // The first bubble 4 rows low, the third 6.
+    let mut moving = rest.clone();
+    moving[0].dy = 4;
+    moving[2].dy = 6;
+    let rgba = frames::screen(&moving, 0);
+    let blank = vec![0u8; w * h];
+    let shown = frames::shown_at(&rgba, &blank);
+    let (pieces, confirmed) = page.track(&shown, (0, 0), false);
+    assert!(pieces.iter().all(|p| p.dy == -6), "{pieces:?}");
+    assert!(!pieces.is_empty());
+    // Painted as render paints it: the mask marked, then moved with the rows.
+    let mut mask = vec![0u8; w * h];
+    lag::mark(&confirmed, w, &mut mask);
+    let rows = lag::source_rows(&pieces, 0, h as i64);
+    let size = (w, h);
+    let painted = lag::shifted(&rgba, 4, size, (0, w as i64), 0, &rows);
+    let mask = lag::shifted(&mask, 1, size, (0, w as i64), 0, &rows);
+    let wrong = (0..w * h)
+        .filter(|&i| mask[i] == 1 && painted[i * 4..i * 4 + 3] != at_rest[i * 4..i * 4 + 3])
+        .count();
+    assert_eq!(wrong, 0, "pixels marked consistent that are not the page's");
+    let marked = |y: usize| mask[y * w + 50] == 1;
+    assert!((121..201).all(marked), "the bubble at its place");
+    assert!((260..340).all(marked), "the bubble its piece moved");
+}

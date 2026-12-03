@@ -38,7 +38,7 @@ macOS（Darwin 27），Deno 2.9.7，真实 Google Chrome 头less 运行 + Playwr
 
 **片段（fragment）与主画布受同一套检查**：每个未被回访接回（`attachedTo` 未设置）的独立片段，都会按自己的局部坐标原点（该片段第一帧的实际落点）重新计算期望位置与期望覆盖集，与主画布一样断言 `missing`/`invented`/`mismatched`/`contaminated` 与 `covered > 0`。片段中包含缩放（`zoom ≠ 1`）帧时内容已被重采样，像素级比对没有意义，只检查帧计数与 `observedPixels > 0`（`pixelChecked: false`）。已被接回主画布的片段自身不持有瓦片，其帧数已经算在目标画布名下（观察台账里的 `canvasId` 已经是回访解析后的最终画布）。
 
-**画布自身的瓦片台账**：与页面内容无关的一致性检查——每个有瓦片的画布（移动、固定、presentation 画布皆可），其 `tile-index/<id>/0/` 的行数必须等于 `CanvasMeta.tileCount`，把每个已存瓦片的 coverage 位图重新计数后求和必须等于 `CanvasMeta.observedPixels`。这只检查画布自己声称持有什么与实际持有什么是否一致，不涉及像素颜色或世界真值。
+**画布自身的瓦片台账**：与页面内容无关的一致性检查——每个有瓦片的画布（移动、固定、presentation 画布皆可），其 `tile-index/<id>/0/` 的行数必须等于 `CanvasMeta.tileCount`，把每个已存瓦片的 coverage 位图重新计数后求和必须等于 `CanvasMeta.observedPixels`。这只检查画布自己声称持有什么与实际持有什么是否一致，不涉及像素颜色或世界真值。同一遍还数画布范围最上面和最下面有几行一个像素也没画（`verifyCanvasAccounting` 的 `blank`），默认必须是 0：画布的范围是成品排版的依据，范围里没画的头尾在成品里是栏旁边的一条透明带（bc_ip4 标题栏下 48 行；`spring-thread-turn` 不剔除时 38 行）。已知的在 `BLANK_EDGE_RATCHETS`，按 2026-12-03 的实测值，只往下：`toolbar-collapse`、`light-toolbar-collapse`、`toolbar-returns` 的页面画布头 78 行（第一个归属时期把第 18–96 行留给栏，画布的顶是第一帧），左边 20 px 那条固定条的画布头 30 行（它的范围从第 18 行起，每一帧都在栏下面）；带外框的成品用栏的带盖住它们。
 
 场景覆盖：二维非单调移动与回访、纵向滚动（变速 / 暂停 / 手抖 / 反向）、横向、斜向、高速 fling、同一区域三次经过、双 pane 独立滚动、无重叠跳转、页面内动画、懒加载改变内容、pinch zoom、大面积纯色、重复列表（单向可解 / 反向不可分辨两个变体）、长条漫画、手机竖屏（状态栏 + 导航栏 + 悬浮按钮 + 滚动条）、可变帧率与重复帧、2× 与 4× 分析因子（`factor4` 场景以 `analysisSize: 480` 运行才是真正的 4×——默认 640 下 `ceil(1920/640)` 只有 3×，断言现在检查 `Engine.factor` 本身，不只是描述文字）、录制中途尺寸改变、地址栏收起（深色栏与页面同色的浅色栏两种）、地址栏收起后往回滚又展开、固定栏下面页面顶端的留白或空行在横向平移时不被当成收起的栏、六种动态元素同时存在、单帧一闪而过的内容、固定栏中途换成另一条栏而指针在栏里扫过、固定栏里的指示灯整段录制都在变、页面四边的弹性越界（指数回弹、按住越过顶边、没弹回就被拖走）、停在页尾时的链接气泡（停住后才出现、停住前出现又随页面离开而消失、停住前出现并留到最后）、编码样本场景。
 
@@ -50,6 +50,8 @@ macOS（Darwin 27），Deno 2.9.7，真实 Google Chrome 头less 运行 + Playwr
 - `blank`：大面积纯色时无纹理帧不被画到任何位置，断言其产生 `UNOBSERVABLE_FRAME` 与独立片段。
 - `rested-hover-bubble-early`：停住前就出现、一直留到录制结束的链接气泡，停稳的每一帧都有它，所以印进成品（3,016 个像素，`maxContaminatedOverlay` 与 `maxContaminatedOverlayRecoverable` 棘轮）；其余三个变体必须为 0，`rested-pointer-nudge` 是停住时就在的文字光标，停了一会儿被鼠标碰开 8 px（docs/ARCHITECTURE.md §十「页面停在边上时，揭示按停稳的样子取时刻」）。
 - `settled-glass-thread`：带外框成品的页尾与最后一帧逐像素比较（`framedEnding`），棘轮 `maxWrong` 66：段落末行右端三处字形残片，来源是拖动时的旧相位。
+- `spring-thread-carry`：卡片下面的时间戳和气泡只在对话串弹簧时看到过，停稳时彼此隔多少行，视频里没有答案，首次放置的误差会留下来（照这个误差算，错的像素至少 172,025 个）。所以它按格判（`limitation: 'cells'`）：不套已知局限「错的像素少于一成」那条，查的是格有没有被撕开、重复，相邻格的间距误差有多大；格和像素的棘轮照样只降不升（坏格 1、间距误差 10 行、`maxMismatched` 172,126、`maxInvented` 38,880）。
+- `spring-thread-turn`：往回拖到开头停住时没看到的气泡，不停顿就掉头往前甩。拖得最靠前的那一帧是画布的顶，它最上面的气泡落后 38 行，放回去以后区域顶上 38 行什么也不显示，别的帧也没到过那里：画布的范围不算这些行（台账的 `blank`）。最上面的格只在弹簧中看过，和 `spring-thread-carry` 一样是估计的位置：坏格 2、间距误差 11 行；`TRUTH_RATCHETS` 里缺的 51 行在画布顶上，那一帧只在气泡落后时显示过它们，位姿又差 13 行。
 
 `toolbar-collapse`（地址栏收起使正文可视区在录制中途变大，issue #1）现在是精确检查：学习器认出栏在第 30 帧从 96 行收到 48 行，栏与页面按时期交接这条带，missing/invented/mismatched/maxError 都是 0（以前只断言错误像素低于 10%，invented 实测 48,360）。归属随时间变化（`Region.epochs`）由 `tests/unit/region-epochs.test.ts` 端到端验证：`toolbar-collapse` 及其「收起后往回滚过起点」的变体，用手放的、带时期的区域跑完整流水线，页面画布要逐像素正确（missing/invented/mismatched/maxError 为 0），而且任何一帧看见过的页面像素都在画布上（`test-results/region-epochs.json`）。第二个变体专门让收起空出的那条带里出现只在那里看得见的内容：哪一遍若一直读第一张标签平面，结果就等于不带时期、页面从第 96 行开始的手放布局，少 30,720 个像素。
 

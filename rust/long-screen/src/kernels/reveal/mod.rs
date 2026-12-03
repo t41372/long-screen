@@ -21,6 +21,7 @@ pub mod blocks;
 mod controls;
 pub mod locate;
 pub mod model;
+pub mod rest;
 pub mod run;
 pub mod stats;
 

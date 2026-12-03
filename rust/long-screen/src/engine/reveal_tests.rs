@@ -43,6 +43,9 @@ fn decision(canvas: &str, layer: &str, x: f64, y: f64) -> ObservedDecision {
         y,
         skip: false,
         skipped: false,
+        deformed: false,
+        last_rest: None,
+        pieces: Vec::new(),
         occlusions: Vec::new(),
     }
 }
@@ -281,6 +284,8 @@ fn observations_keep_only_the_decisions_the_stage_covers() {
     let mut s = session(6);
     let blind = |x: f64, y: f64, skip: bool| ObservedDecision {
         skipped: true,
+        deformed: false,
+        last_rest: None,
         skip,
         ..decision("world", "page", x, y)
     };
@@ -329,6 +334,8 @@ fn a_blind_frame_of_a_layer_that_moved_does_not_vote() {
             2,
             vec![ObservedDecision {
                 skipped: true,
+                deformed: false,
+                last_rest: None,
                 skip: true,
                 ..decision("world", "page", 0.0, 16.0)
             }],
@@ -532,6 +539,33 @@ fn a_block_written_in_part_copies_its_rows_and_keeps_its_owner() {
     }
     assert_eq!(t.owner, vec![9; 4]);
     assert_eq!((t.conflicts[3], t.quality[3]), (3, 10));
+}
+
+// A block copy of some rows only reads those rows of its source: a frame shown with its pieces put back takes a block
+// at the region's edge from rows that end where the frame does (`kernels::reveal::run::remap`). Failure case: the
+// rows it does not copy read anyway, past the frame's last row.
+#[test]
+fn a_block_written_in_part_reads_only_its_rows() {
+    let mut t = tile(32);
+    let src: Vec<u8> = (0..64)
+        .map(|i| if i % 4 == 3 { 255 } else { 0x55 })
+        .collect();
+    let mut rows = [0u16; QUALITY_BLOCK];
+    rows[..5].fill(u16::MAX);
+    write_block(
+        &mut t,
+        32,
+        (16, 16),
+        41,
+        Kind::Component,
+        |r| {
+            assert!(r < 5, "row {r} read");
+            &src
+        },
+        Pixels::Rows(rows),
+    );
+    let p = 20 * 32 + 16;
+    assert_eq!(&t.pixels[p * 4..p * 4 + 64], &src[..]);
 }
 
 #[test]
