@@ -40,6 +40,43 @@ function thread(seed: number): { world: World; cells: Rect[] } {
   return { world, cells };
 }
 
+/** Rows of the thread from which `group` replaces the random cells, and where they end. */
+const GROUP = { from: 870, to: 1600 };
+
+/** A thread whose rows `GROUP.from..GROUP.to` hold, instead of random cells, a card cut by the opening rest's bottom
+ *  edge (the viewport's height), then a timestamp, two bubbles shorter than a few strips, a second card and a bubble: a
+ *  card whose top the rest showed and the cells below it, which only moving frames show (bc_ip4's link preview,
+ *  2026-11-27). */
+function grouped(seed: number): { world: World; cells: Rect[] } {
+  const { world, cells } = thread(seed);
+  const clash = cells.filter((c) => c.y < GROUP.to && c.y + c.height > GROUP.from);
+  const top = Math.min(GROUP.from, ...clash.map((c) => c.y)), end = Math.max(GROUP.to, ...clash.map((c) => c.y + c.height));
+  world.fill({ x: 0, y: top, width: WIDTH, height: end - top }, PAGE);
+  const kept = cells.filter((c) => !clash.includes(c));
+  const bubble = (r: Rect, right: boolean, lines: number, seed: number) => {
+    world.fill(r, right ? [0, 122, 255] : [233, 233, 235]);
+    for (let line = 0; line < lines; line++) {
+      const w = line === lines - 1 ? Math.floor((r.width - 24) * .6) : r.width - 24;
+      world.textLine(r.x + 12, r.y + 7 + 24 * line, w, seed + line, right ? [236, 240, 255] : [20, 20, 24], 1.4);
+    }
+    kept.push(r);
+  };
+  const card = (r: Rect, seed: number) => {
+    world.fill(r, [233, 233, 235]);
+    world.picture({ x: r.x + 4, y: r.y + 4, width: r.width - 8, height: r.height - 8 }, seed);
+    kept.push(r);
+  };
+  card({ x: 12, y: VIEW - 83, width: 300, height: 170 }, 90211);
+  const stamp = { x: Math.floor((WIDTH - 150) / 2), y: 1094, width: 150, height: 16 };
+  world.textLine(stamp.x, stamp.y + 1, stamp.width, 4417, [142, 142, 147], 1);
+  kept.push(stamp);
+  bubble({ x: WIDTH - 12 - 220, y: 1134, width: 220, height: 38 }, true, 1, 5501);
+  bubble({ x: 12, y: 1194, width: 280, height: 62 }, false, 2, 6607);
+  card({ x: WIDTH - 12 - 320, y: 1280, width: 320, height: 190 }, 77031);
+  bubble({ x: 12, y: 1494, width: 260, height: 86 }, false, 3, 8803);
+  return { world, cells: kept.sort((a, b) => a.y - b.y) };
+}
+
 /** Where the viewport's top sits on the thread in each frame, and the finger's height on screen while it touches. */
 interface Gesture {
   scroll: number[];
@@ -74,6 +111,39 @@ function drag(rest: number): Gesture {
   move(12, -30);
   while (Math.abs(d) >= .6) d *= .85, s += d, scroll.push(Math.round(s)), touch.push(t);
   hold(12, t);
+  return { scroll, touch };
+}
+
+/** Rests, then drags the thread forward ever faster and lets it coast to a rest past the cells below the rest's edge,
+ *  which are never seen at rest: steps ramp to 35 rows over 8 frames, hold for 10, ramp to 62 over 8 and decay by 8% a
+ *  frame. The finger starts low on the screen and stops at its top edge. The cells far from it lag the most, up to 66 rows
+ *  more than the cells near it, past the 41 rows a strip is looked for (`lag::search_rows`), while no step changes how far
+ *  apart the cells are by more than 5 rows, which the poses' tracking follows. */
+function carry(rest: number): Gesture {
+  const scroll: number[] = [], touch: (number | null)[] = [];
+  let s = 0, t = 600, v = 0;
+  for (let i = 0; i < rest; i++) scroll.push(0), touch.push(null);
+  for (const [to, n] of [[35, 8], [35, 10], [62, 8]]) {
+    const from = v;
+    for (let k = 1; k <= n; k++) v = from + (to - from) * k / n, s += v, t = Math.max(0, t - v), scroll.push(Math.round(s)), touch.push(t);
+  }
+  while (v >= .6) v *= .92, s += v, scroll.push(Math.round(s)), touch.push(t);
+  for (let i = 0; i < 14; i++) scroll.push(Math.round(s)), touch.push(t);
+  return { scroll, touch };
+}
+
+/** Rests, then drags the thread back towards its start ever faster, to cells the rest never showed, and turns there
+ *  without stopping: the finger, low on the screen by then, flings it forward again past where it rested, and it coasts
+ *  to a rest. The frame furthest back is the canvas's top, and its top cells, far from the finger, lag the most (bc_ip4,
+ *  2026-11-27: at the turn, frame 69, its top card lags tens of rows). */
+function turn(rest: number): Gesture {
+  const scroll: number[] = [], touch: (number | null)[] = [];
+  let s = 1000, t = 500;
+  const move = (step: number) => (s += step, t -= step, scroll.push(Math.round(s)), touch.push(t));
+  for (let i = 0; i < rest; i++) scroll.push(s), touch.push(null);
+  for (const step of [-10, -25, -40, -50, -55, -55, -55, -55, -55, -55, 20, 50, 80, 90, 90]) move(step);
+  for (let v = 90 * .9; v >= .6; v *= .9) s += v, scroll.push(Math.round(s)), touch.push(t);
+  for (let i = 0; i < 14; i++) scroll.push(Math.round(s)), touch.push(t);
   return { scroll, touch };
 }
 
@@ -117,9 +187,10 @@ function rowSource(cells: Rect[], lag: number[], scroll: number, row: number): n
  *  exactly the page. `flick` rests, is flung down once and coasts to a stop; `drag` rests, is dragged down, held, dragged
  *  back past where it rested, and comes to rest above it, so the page seen at rest is seen again while it springs.
  *  `moving`: the recording starts as the finger does, with no rest before the spring, as most recordings do. */
-export function springThread(kind: 'flick' | 'drag', moving = false): Scenario {
+export function springThread(kind: 'flick' | 'drag' | 'carry' | 'turn', moving = false): Scenario {
   const rest = moving ? 1 : 14;
-  const { world, cells } = thread(kind === 'flick' ? 4711 : 1729), g = kind === 'flick' ? flick(rest) : drag(rest);
+  const { world, cells } = kind === 'carry' ? grouped(2203) : thread(kind === 'flick' ? 4711 : kind === 'turn' ? 3301 : 1729);
+  const g = kind === 'flick' ? flick(rest) : kind === 'drag' ? drag(rest) : kind === 'turn' ? turn(rest) : carry(rest);
   const lag = lags(cells, g), viewport = { x: 0, y: TOP, width: WIDTH, height: VIEW };
   const layer: Layer = {
     id: 'body',
@@ -139,7 +210,11 @@ export function springThread(kind: 'flick' | 'drag', moving = false): Scenario {
     description:
       (kind === 'flick'
         ? '对话气泡跟着手指像弹簧一样滞后：静止、快滑一次、减速停下。气泡本身不变形，只有气泡之间的距离在变。'
-        : '对话气泡跟着手指像弹簧一样滞后：静止、往下拖、按住、拖回静止处以上再停下，静止时看过的页面在拖动时又看到一次。') +
+        : kind === 'drag'
+        ? '对话气泡跟着手指像弹簧一样滞后：静止、往下拖、按住、拖回静止处以上再停下，静止时看过的页面在拖动时又看到一次。'
+        : kind === 'carry'
+        ? '对话气泡跟着手指像弹簧一样滞后：静止时一张卡片被视口下缘切开，接着越拖越快，再减速停在这组气泡之后；卡片下面的时间戳和气泡只在移动时看到。'
+        : '对话气泡跟着手指像弹簧一样滞后：静止，往回拖到静止时没看到的气泡，不停顿就掉头往前甩，再减速停下；拖得最靠前的那一帧，顶上的气泡滞后最多。') +
       (moving ? '录屏一开始手指就在动，弹簧之前没有静止的帧。' : ''),
     width: WIDTH,
     height: HEIGHT,
@@ -158,10 +233,14 @@ export function springThread(kind: 'flick' | 'drag', moving = false): Scenario {
     settings: { analysisSize: 240 },
     // Measured, not targets: the poses chained through steps no translation explains leave the rest after the spring 1–3
     // rows from the rest before it, and the cells the two rests share are torn where they meet (docs/ARCHITECTURE.md
-    // §七 "弹簧滞后").
+    // §七 "弹簧滞后"). The carry's cells below the opening rest's edge, seen only while it springs, come out torn (9 of
+    // 22) or up to 35 rows from their neighbours' distance, and its final rest 72 rows from where the poses started. The
+    // turn's cells come out torn (4 of 13) or up to 42 rows from their neighbours' distance.
     expect: {
       fragments: { body: 0 },
-      limitation: true,
+      // The carry's cells below the opening rest's edge are seen only while the thread springs: the video never shows how
+      // far apart they rest, so it is judged by its cells.
+      limitation: kind === 'carry' ? 'cells' : true,
       maxError: Infinity,
       status: 'complete',
       factor: 5,
@@ -170,10 +249,14 @@ export function springThread(kind: 'flick' | 'drag', moving = false): Scenario {
       // 5 cells, 128,109 wrong). The drag moving from its first frame, not a scenario because it is wrong on more than a
       // tenth of its pixels either way, keeps 5 of 10 cells with 131,098 wrong (before: 2 cells, 129,010 wrong).
       ...(moving
-        ? { maxMissing: 540, maxMismatched: 89301, maxBrokenCells: 3, maxStray: 213064 }
+        ? { maxMissing: 540, maxMismatched: 89301, maxBrokenCells: 3, maxStray: 213064, maxCellGap: 2 }
         : kind === 'flick'
-        ? { maxMissing: 540, maxMismatched: 46288, maxBrokenCells: 3, maxStray: 212076 }
-        : { maxMissing: 1080, maxMismatched: 29342, maxProvisional: 1145, maxBrokenCells: 1, maxStray: 115166 }),
+        ? { maxMissing: 540, maxMismatched: 46288, maxBrokenCells: 3, maxStray: 212076, maxCellGap: 3 }
+        : kind === 'drag'
+        ? { maxMissing: 1080, maxMismatched: 29342, maxProvisional: 1145, maxBrokenCells: 1, maxStray: 115166 }
+        : kind === 'carry'
+        ? { maxMismatched: 292027, maxInvented: 38880, maxBrokenCells: 9, maxStray: 275887, maxCellGap: 35 }
+        : { maxMissing: 1080, maxMismatched: 94513, maxProvisional: 2268, maxBrokenCells: 4, maxStray: 189219, maxCellGap: 42 }),
       diagnostics: { present: [], absent: ['UNPLACED_FRAGMENT', 'SCALE_CHANGE_FRAGMENT', 'PROCESSING_ERROR'] },
     },
   };

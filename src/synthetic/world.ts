@@ -305,8 +305,11 @@ export interface Expectations {
   bounds?: Rect;
   /** Declared pixel-level ambiguity: placements may differ from truth only by multiples of this period (identical repeated rows). */
   ambiguousPeriod?: number;
-  /** Known limitation: the run must complete and report conflicts, but pixel-set equality is not asserted. */
-  limitation?: boolean;
+  /** Known limitation: the run must complete and report conflicts, but pixel-set equality is not asserted; wrong pixels
+   *  must stay under a tenth of the covered ones. `'cells'`: content no frame showed at rest, whose distances the video
+   *  never shows settled, so the truth's pixels cannot be the measure: it is judged by its cells instead (none torn, doubled
+   *  or missing past the cell ratchets, `maxBrokenCells`, `maxDoubledCells`, `maxCellGap`), and the pixel ratchets. */
+  limitation?: boolean | 'cells';
   /** Exact integer analysis downscale factor (`Engine.factor`) this scenario's frame size and settings must produce, when declared. */
   factor?: number;
   /** Ratchets on ground-truth pixel discrepancies, asserted in addition to the branch above (main canvas and every pixel-checked
@@ -357,6 +360,9 @@ export interface Expectations {
    *  of a whole cell (the pieces such cells leave). Both default to 0. */
   maxBrokenCells?: number;
   maxStray?: number;
+  /** Ratchets on `verifyCells`' doubled cells and the largest gap between neighbouring cells' offsets; default 0. */
+  maxDoubledCells?: number;
+  maxCellGap?: number;
   /** Ratchet on the temporal conflicts a fixed overlay's canvas reports where the band itself shows moving content (the
    *  page seen through a sheet's rounded corners). Defaults to 0: a static band reports none. */
   maxFixedConflicts?: number;

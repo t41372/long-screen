@@ -50,6 +50,8 @@ macOS（Darwin 27），Deno 2.9.7，真实 Google Chrome 头less 运行 + Playwr
 - `blank`：大面积纯色时无纹理帧不被画到任何位置，断言其产生 `UNOBSERVABLE_FRAME` 与独立片段。
 - `rested-hover-bubble-early`：停住前就出现、一直留到录制结束的链接气泡，停稳的每一帧都有它，所以印进成品（3,016 个像素，`maxContaminatedOverlay` 与 `maxContaminatedOverlayRecoverable` 棘轮）；其余三个变体必须为 0，`rested-pointer-nudge` 是停住时就在的文字光标，停了一会儿被鼠标碰开 8 px（docs/ARCHITECTURE.md §十「页面停在边上时，揭示按停稳的样子取时刻」）。
 - `settled-glass-thread`：带外框成品的页尾与最后一帧逐像素比较（`framedEnding`），棘轮 `maxWrong` 66：段落末行右端三处字形残片，来源是拖动时的旧相位。
+- `spring-thread-carry`：卡片下面的时间戳和气泡只在对话串弹簧时看到过，停稳时彼此隔多少行，视频里没有答案，首次放置的误差会留下来。所以它按格判（`limitation: 'cells'`）：不套已知局限「错的像素少于一成」那条，查的是格有没有被撕开、重复，相邻格的间距误差有多大；格和像素的棘轮照样只降不升（坏格 9、间距误差 35 行、`maxMismatched` 292,027、`maxInvented` 38,880）。
+- `spring-thread-turn`：往回拖到开头停住时没看到的气泡，不停顿就掉头往前甩，再减速停下。拖得最靠前的那一帧是画布的顶，它最上面的气泡离手指最远、落后最多；这些格只在弹簧中看过，和 `spring-thread-carry` 一样，首次放置的误差会留下来（坏格 4、间距误差 42 行、`maxMismatched` 94,513）。`TRUTH_RATCHETS` 里缺的 22 行：13 行在画布顶上，那一帧的位姿差 13 行；9 行在页尾。
 
 `toolbar-collapse`（地址栏收起使正文可视区在录制中途变大，issue #1）现在是精确检查：学习器认出栏在第 30 帧从 96 行收到 48 行，栏与页面按时期交接这条带，missing/invented/mismatched/maxError 都是 0（以前只断言错误像素低于 10%，invented 实测 48,360）。归属随时间变化（`Region.epochs`）由 `tests/unit/region-epochs.test.ts` 端到端验证：`toolbar-collapse` 及其「收起后往回滚过起点」的变体，用手放的、带时期的区域跑完整流水线，页面画布要逐像素正确（missing/invented/mismatched/maxError 为 0），而且任何一帧看见过的页面像素都在画布上（`test-results/region-epochs.json`）。第二个变体专门让收起空出的那条带里出现只在那里看得见的内容：哪一遍若一直读第一张标签平面，结果就等于不带时期、页面从第 96 行开始的手放布局，少 30,720 个像素。
 

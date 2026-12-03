@@ -604,6 +604,8 @@ export const SCENARIO_NAMES = [
   'spring-thread-flick',
   'spring-thread-drag',
   'spring-thread-flick-moving',
+  'spring-thread-carry',
+  'spring-thread-turn',
 ] as const;
 export type ScenarioName = typeof SCENARIO_NAMES[number];
 /** Nested scrolling, which the engine does not reconstruct yet (docs/ARCHITECTURE.md §九): a scroll box that moves
@@ -1076,6 +1078,10 @@ export function buildScenario(name: ScenarioName | string): Scenario {
       return springThread('drag');
     case 'spring-thread-flick-moving':
       return springThread('flick', true);
+    case 'spring-thread-carry':
+      return springThread('carry');
+    case 'spring-thread-turn':
+      return springThread('turn');
     case 'repeated-list-reversal': {
       const world = makeWorld(900, 2800, 131, 'list');
       const path = linearPath([{ x: 0, y: 0 }, { x: 0, y: 1500 }, { x: 0, y: 1200 }, { x: 0, y: 2300 }], [100, 20, 44]);

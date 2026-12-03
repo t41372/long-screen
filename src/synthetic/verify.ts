@@ -674,6 +674,14 @@ export interface CellReport {
   stray: number;
   /** The cells (indices into `layer.cells`) a frame showed whole but the canvas does not show intact. */
   broken: number[];
+  /** The cells a frame showed whole of which the canvas shows some row more than once: of the cell's rows, those no
+   *  other row of the world repeats in the cell's columns, each found on the canvas, in the columns the truth puts the
+   *  cell in, whole and pixel for pixel. A doubled cell can leave one copy intact and the other in pieces, which only
+   *  `stray` counts, among every other piece. */
+  doubled: number[];
+  /** The largest difference between the offsets of two intact cells next to each other in the thread: how far the
+   *  canvas moved one cell against the next from where the truth puts them apart. */
+  maxGap: number;
 }
 /** Rows a cell may sit away from its place in the truth: a page that springs is placed by its frames, whose cells
  *  disagree by tens of rows while it moves, so a cell seen only then has no single true position, only a true shape. */
@@ -716,6 +724,8 @@ export async function verifyCells(result: VerifiableRun, layer: Layer): Promise<
   }
   const world = layer.world, explained = new Uint8Array(bw * bh), broken: number[] = [];
   let intact = 0, maxShift = 0;
+  // Intact cells and their offsets.
+  const order: [number, number][] = [];
   for (const i of [...seen].sort((a, b) => a - b)) {
     const c = cells[i], cx0 = c.x - origin.x + layer.viewport.x - x0, cy0 = c.y - origin.y + layer.viewport.y - y0;
     const matches = (k: number) => {
@@ -738,12 +748,51 @@ export async function verifyCells(result: VerifiableRun, layer: Layer): Promise<
       continue;
     }
     intact++, maxShift = Math.max(maxShift, Math.abs(shift));
+    order.push([i, shift]);
     for (let y = 0; y < c.height; y++) explained.fill(1, (cy0 + shift + y) * bw + cx0, (cy0 + shift + y) * bw + cx0 + c.width);
   }
   const bg = (scenario.background[0] << 16) | (scenario.background[1] << 8) | scenario.background[2];
   let stray = 0;
   for (let j = 0; j < rgb.length; j++) if (covered[j] && !explained[j] && rgb[j] !== bg) stray++;
-  return { cells: seen.size, intact, maxShift, stray, broken };
+  // Rows of a cell as keys of their pixels in the cell's columns, on the world and on the canvas.
+  const key = (pixel: (x: number) => number, width: number) => {
+    let a = 2166136261, b = 5381;
+    for (let x = 0; x < width; x++) {
+      const v = pixel(x);
+      a = Math.imul(a ^ v, 16777619) >>> 0, b = (Math.imul(b, 33) + v) >>> 0;
+    }
+    return `${a}:${b}`;
+  };
+  const doubled: number[] = [];
+  for (const i of [...seen].sort((a, b) => a - b)) {
+    const c = cells[i], cx0 = c.x - origin.x + layer.viewport.x - x0;
+    if (cx0 < 0 || cx0 + c.width > bw) continue;
+    const inWorld = new Map<string, number>(), onCanvas = new Map<string, number>();
+    for (let y = 0; y < world.height; y++) {
+      const k = key((x) => {
+        const w = world.rgb(world.data, c.x + x, y);
+        return (w[0] << 16) | (w[1] << 8) | w[2];
+      }, c.width);
+      inWorld.set(k, (inWorld.get(k) ?? 0) + 1);
+    }
+    for (let y = 0; y < bh; y++) {
+      let whole = true;
+      for (let x = 0; x < c.width && whole; x++) whole = covered[y * bw + cx0 + x] === 1;
+      if (!whole) continue;
+      const k = key((x) => rgb[y * bw + cx0 + x], c.width);
+      onCanvas.set(k, (onCanvas.get(k) ?? 0) + 1);
+    }
+    const twice = Array.from({ length: c.height }, (_, r) =>
+      key((x) => {
+        const w = world.rgb(world.data, c.x + x, c.y + r);
+        return (w[0] << 16) | (w[1] << 8) | w[2];
+      }, c.width)).some((k) => inWorld.get(k) === 1 && (onCanvas.get(k) ?? 0) > 1);
+    if (twice) doubled.push(i);
+  }
+  let maxGap = 0;
+  order.sort((a, b) => cells[a[0]].y - cells[b[0]].y);
+  for (let k = 1; k < order.length; k++) maxGap = Math.max(maxGap, Math.abs(order[k][1] - order[k - 1][1]));
+  return { cells: seen.size, intact, maxShift, stray, broken, doubled, maxGap };
 }
 export async function verifyLayer(result: VerifiableRun, layer: Layer, options: { tolerance?: number } = {}): Promise<LayerReport> {
   const { atlas, scenario } = result, region = matchRegion(result, layer), code = atlas.code(region), tolerance = options.tolerance ?? 0;
