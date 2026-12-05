@@ -426,3 +426,102 @@ Deno.test({
     }
   },
 });
+// A recording can be dropped anywhere on the page, not only on the printer's screen, and pasted into the page. Failure
+// cases, written before the code: a file dropped outside the screen is ignored; the screen does not light up while a
+// file is dragged over the rest of the page, or stays lit after it leaves; a pasted recording is ignored; a pasted file
+// that is not a video gets no explanation; a text drag or a text paste is taken over by the page.
+for (const browser of ['chromium', 'webkit'] as const) {
+  Deno.test({
+    name: `browser UI (${browser}): a recording dropped anywhere on the page or pasted into it is chosen; text drags and pastes pass`,
+    sanitizeOps: false,
+    sanitizeResources: false,
+    fn: async () => {
+      const h = await harness({ browser });
+      try {
+        const page = h.page;
+        await page.goto(h.base + '/');
+        await page.waitForFunction('!!window.longScreen');
+        // Real File objects come from a file input the test adds outside the page's own controls.
+        await page.evaluate(() => {
+          for (const id of ['carry-a', 'carry-b', 'carry-c']) {
+            const input = document.createElement('input');
+            input.type = 'file', input.id = id, input.hidden = true;
+            document.body.append(input);
+          }
+        });
+        const fixture = (name: string) => new URL(`../fixtures/${name}`, import.meta.url).pathname;
+        const notes = `${results}paste-notes.md`;
+        await Deno.writeTextFile(notes, '# 笔记\n\n不是视频。\n');
+        await page.setInputFiles('#carry-a', fixture('scroll.mp4'));
+        await page.setInputFiles('#carry-b', fixture('negative-cts-v0.mov'));
+        await page.setInputFiles('#carry-c', notes);
+
+        // Pasted anywhere: the recording is chosen.
+        const pasted = await page.evaluate(() => {
+          const dt = new DataTransfer();
+          dt.items.add((document.querySelector('#carry-a') as HTMLInputElement).files![0]);
+          const e = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
+          document.querySelector('.app-footer')!.dispatchEvent(e);
+          return e.defaultPrevented;
+        });
+        assert(pasted, 'a pasted file is taken by the page');
+        await page.waitForFunction(() => document.querySelector('#file-title')?.textContent === 'scroll.mp4', null, { timeout: 30000 });
+
+        // Dragged over the page outside the screen: the screen lights up, leaving clears it, a drop there chooses the file.
+        const dragged = await page.evaluate(() => {
+          const dt = new DataTransfer();
+          dt.items.add((document.querySelector('#carry-b') as HTMLInputElement).files![0]);
+          const at = document.querySelector('.steps')!, screen = document.querySelector('#drop-zone')!;
+          const fire = (type: string) => {
+            const e = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt });
+            at.dispatchEvent(e);
+            return e.defaultPrevented;
+          };
+          fire('dragenter');
+          const accepted = fire('dragover'), lit = screen.classList.contains('dragging');
+          fire('dragleave');
+          const clearedOnLeave = !screen.classList.contains('dragging');
+          fire('dragenter'), fire('dragover');
+          const dropped = fire('drop');
+          return { accepted, lit, clearedOnLeave, dropped, clearedOnDrop: !screen.classList.contains('dragging') };
+        });
+        assertEquals(dragged, { accepted: true, lit: true, clearedOnLeave: true, dropped: true, clearedOnDrop: true });
+        await page.waitForFunction(() => document.querySelector('#file-title')?.textContent === 'negative-cts-v0.mov', null, {
+          timeout: 30000,
+        });
+
+        // A pasted file that is not a video is refused with the same explanation as choosing it; the recording stays.
+        await page.evaluate(() => {
+          const dt = new DataTransfer();
+          dt.items.add((document.querySelector('#carry-c') as HTMLInputElement).files![0]);
+          document.body.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+        });
+        await page.waitForFunction(() => document.querySelector('#toast')?.textContent?.includes('paste-notes.md'), null, {
+          timeout: 10000,
+        });
+        assertEquals(await page.textContent('#file-title'), 'negative-cts-v0.mov');
+
+        // Text is not a file: the page neither takes a text drag nor a text paste.
+        const text = await page.evaluate(() => {
+          const dt = new DataTransfer();
+          dt.setData('text/plain', 'hello');
+          const over = new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt });
+          document.querySelector('.steps')!.dispatchEvent(over);
+          const paste = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
+          document.body.dispatchEvent(paste);
+          return {
+            dragTaken: over.defaultPrevented,
+            pasteTaken: paste.defaultPrevented,
+            lit: document.querySelector('#drop-zone')!.classList.contains('dragging'),
+          };
+        });
+        assertEquals(text, { dragTaken: false, pasteTaken: false, lit: false });
+        assertEquals(await page.textContent('#file-title'), 'negative-cts-v0.mov');
+        assertEquals(h.errors, []);
+        assertEquals(h.external, []);
+      } finally {
+        await h.close();
+      }
+    },
+  });
+}

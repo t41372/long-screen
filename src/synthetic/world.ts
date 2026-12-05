@@ -227,6 +227,11 @@ export interface Layer {
   path: Point[];
   /** Per-frame magnification (1 = native pixels). Values ≠ 1 resample the world, so pixel identity is not expected there. */
   zoom?: number[];
+  /** Vertical sampling offset of a displayed row during a non-rigid scroll, relative to the true path. */
+  rowOffset?: (row: number, frame: number) => number;
+  /** The page's rigid pieces when it does not scroll rigidly (a chat's bubbles, `rowOffset`), in world pixels: each must
+   *  appear whole and once on the canvas, near where the truth puts it (`verifyCells`). */
+  cells?: Rect[];
   /** World-space rectangles redrawn every frame (animation, playing video, live counters). */
   dynamics?: {
     rect: Rect;
@@ -240,6 +245,10 @@ export interface Layer {
   /** The world's border is the page's edge: what a viewport shows past it is the browser's overscroll background,
    *  not page content, so the verifier never expects it and counts any of it on the canvas as invented. */
   pageEdges?: boolean;
+  /** A scroll container inside the layer with this id (nested scrolling): its viewport moves with that layer and it
+   *  scrolls by itself too. The engine must give it a canvas of its own, a child of the parent's region
+   *  (`Region.parent`); the verifier matches it there and expects every pixel of its viewport in every frame. */
+  parent?: string;
 }
 /** Actual screen membership; absent per-frame geometry retains the base viewport. */
 export function viewportAt(layer: Layer, frame: number): Rect {
@@ -278,6 +287,11 @@ export interface Scenario {
   settings?: Partial<Settings>;
 }
 export interface Expectations {
+  /** Native-width rows of the framed print that must equal one independently rendered source observation exactly. */
+  framedBands?: { edge: 'top' | 'bottom'; height: number; frame: number }[];
+  /** A whole observed page ending, its expected print height and an ink colour to count over the entire print;
+   *  `maxWrong` pixels of the page may differ from the frame (a ratchet: only moves down). */
+  framedEnding?: { frame: number; pageTop: number; height: number; marker: RGB; maxWrong?: number };
   /** Expected number of unplaced fragments per layer id (0 = one continuous canvas). */
   fragments: Record<string, number>;
   diagnostics: { present: string[]; absent: string[] };
@@ -291,8 +305,11 @@ export interface Expectations {
   bounds?: Rect;
   /** Declared pixel-level ambiguity: placements may differ from truth only by multiples of this period (identical repeated rows). */
   ambiguousPeriod?: number;
-  /** Known limitation: the run must complete and report conflicts, but pixel-set equality is not asserted. */
-  limitation?: boolean;
+  /** Known limitation: the run must complete and report conflicts, but pixel-set equality is not asserted; wrong pixels
+   *  must stay under a tenth of the covered ones. `'cells'`: content no frame showed at rest, whose distances the video
+   *  never shows settled, so the truth's pixels cannot be the measure: it is judged by its cells instead (none torn, doubled
+   *  or missing past the cell ratchets, `maxBrokenCells`, `maxDoubledCells`, `maxCellGap`), and the pixel ratchets. */
+  limitation?: boolean | 'cells';
   /** Exact integer analysis downscale factor (`Engine.factor`) this scenario's frame size and settings must produce, when declared. */
   factor?: number;
   /** Ratchets on ground-truth pixel discrepancies, asserted in addition to the branch above (main canvas and every pixel-checked
@@ -325,9 +342,11 @@ export interface Expectations {
    *  unconditionally in scenario-check.ts). Defaults to 0 — a scenario with real unobservable content records
    *  the analytic number as a comment where it declares this. */
   maxContaminatedOverlayUnobservable?: number;
-  /** Net provisional-pixel count (CanvasMeta.provisionalPixels) the main canvas must end at or below once the run
-   *  finishes: unhealed world-consistency mask flags still standing in the final result. Defaults to 0 (exact) —
-   *  a scenario with overlays/dynamics that a one-frame lookahead cannot fully heal declares a measured value. */
+  /** Main-canvas pixels whose tile still carries the provisional bit once the run finishes (after the reveal stage):
+   *  unhealed world-consistency mask flags still standing in the final result. The render pass's own net count
+   *  (CanvasMeta.provisionalPixels) is reported as `renderProvisionalPixels` but not bounded: the reveal stage
+   *  replaces many flagged blocks afterwards. Defaults to 0 (exact) — a scenario with overlays/dynamics that a
+   *  one-frame lookahead cannot fully heal declares a measured value. */
   maxProvisional?: number;
   /** Fixed overlays the engine is known not to learn as fixed (a measured limitation): a run in which no fixed canvas
    *  overlaps one is recorded in the report instead of failing. Once a fixed canvas covers it, the check fails until
@@ -336,6 +355,17 @@ export interface Expectations {
   /** Ratchet on `torn` (pixels of an `atomic` dynamic stitched from more than one moment), main canvas and every
    *  fragment. Defaults to 0. */
   maxTorn?: number;
+  /** Ratchets on `verifyCells` for a layer that declares `cells`: cells a frame showed whole that are not on the canvas
+   *  pixel for pixel at one offset (torn, doubled or mixed), and covered pixels that are neither the background nor part
+   *  of a whole cell (the pieces such cells leave). Both default to 0. */
+  maxBrokenCells?: number;
+  maxStray?: number;
+  /** Ratchets on `verifyCells`' doubled cells and the largest gap between neighbouring cells' offsets; default 0. */
+  maxDoubledCells?: number;
+  maxCellGap?: number;
+  /** Ratchet on the temporal conflicts a fixed overlay's canvas reports where the band itself shows moving content (the
+   *  page seen through a sheet's rounded corners). Defaults to 0: a static band reports none. */
+  maxFixedConflicts?: number;
 }
 export interface RenderedFrame {
   image: RGBA;
@@ -368,15 +398,14 @@ function blit(target: RGBA, x: number, y: number, source: Uint8ClampedArray, sw:
     target.data.set(source.subarray((sy * sw + sr.x + x0) * 4, (sy * sw + sr.x + x1) * 4), (ty * target.width + x + x0) * 4);
   }
 }
+/** Fills `r` (integer coordinates, clipped to `target`) with `c`, opaque. One row is built once and copied into each row
+ *  of the rect: a loop over every pixel of every fill ran billions of times per scenario shard, past what the
+ *  coverage counters hold (they wrapped, and the fill read as never run). */
 export function fillRGBA(target: RGBA, r: Rect, c: RGB): void {
-  for (let y = Math.max(0, r.y); y < Math.min(target.height, r.y + r.height); y++) {
-    for (let x = Math.max(0, r.x); x < Math.min(target.width, r.x + r.width); x++) {
-      const i = (y * target.width + x) * 4;
-      target.data[i] = c[0];
-      target.data[i + 1] = c[1];
-      target.data[i + 2] = c[2];
-      target.data[i + 3] = 255;
-    }
+  const x0 = Math.max(0, r.x), row = new Uint8ClampedArray(Math.max(0, Math.min(target.width, r.x + r.width) - x0) * 4);
+  for (let i = 0; i < row.length; i += 4) row.set([c[0], c[1], c[2], 255], i);
+  for (let y = Math.max(0, r.y); row.length && y < Math.min(target.height, r.y + r.height); y++) {
+    target.data.set(row, (y * target.width + x0) * 4);
   }
 }
 /** Renders one frame with lossless crops, patches, zoom resampling, world dynamics and screen overlays. */
@@ -415,7 +444,16 @@ export function renderFrame(s: Scenario, index: number): RenderedFrame {
       }
       dynamicRects[layer.id].push(d.rect);
     }
-    if (zoom === 1) {
+    if (layer.rowOffset) {
+      for (let y = 0; y < v.height; y++) {
+        blit(image, v.x, v.y + y, data, layer.world.width, {
+          x: p.x,
+          y: p.y + y + layer.rowOffset(y, index),
+          width: v.width,
+          height: 1,
+        });
+      }
+    } else if (zoom === 1) {
       if (layer.pageEdges) {
         // Only the page's own columns: past its left or right edge the viewport shows the background. (blit reads a
         // row past the world's width into the next row, which the older scenarios' 1-px jitter relies on.)

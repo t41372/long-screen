@@ -9,6 +9,8 @@ dist-package.build/
 dist-test/
 dist-test.build/
 rust/target/
+# a worktree's own CARGO_TARGET_DIR (rust/target-native, rust/target-wt, …)
+rust/target-*/
 # coverage and test artefacts
 .coverage/
 coverage/

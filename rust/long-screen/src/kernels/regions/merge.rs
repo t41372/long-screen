@@ -8,7 +8,7 @@ use crate::kernels::geometry::Rect;
 
 /// Distinct sampled rows, and as many columns, a region's own structure must reach before its votes can make it
 /// fixed UI (`freeze_stationary_regions`): one line, horizontal or vertical, reaches two at most.
-const VISIBLE_STRUCTURE_LINES: u32 = 3;
+pub(super) const VISIBLE_STRUCTURE_LINES: u32 = 3;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Stage: merge slivers into the nearest large moving region, then absorb sticky/collapsing header edge regions

@@ -232,19 +232,47 @@ export function createSourceFile(state: AppState, deps: { addDiagnostic(d: Diagn
         $<HTMLInputElement>('file-input').click();
       }
     };
-    drop.ondragover = (e) => {
-      e.preventDefault();
-      drop.classList.add('dragging');
-    };
-    drop.ondragleave = () => drop.classList.remove('dragging');
-    drop.ondrop = (e) => {
-      e.preventDefault();
+    // A recording can be dropped anywhere on the page; the printer's screen lights up while a file is over it. Only
+    // drags that carry files are taken, so dragging text keeps its usual behaviour. `dragenter`/`dragleave` fire for
+    // every element crossed, so the screen stays lit until as many leaves as enters have been seen.
+    const carriesFiles = (e: DragEvent) => !!e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files');
+    let over = 0;
+    const unlight = () => {
+      over = 0;
       drop.classList.remove('dragging');
+    };
+    document.addEventListener('dragenter', (e) => {
+      if (!carriesFiles(e)) return;
+      over++;
+      drop.classList.add('dragging');
+    });
+    document.addEventListener('dragover', (e) => {
+      if (!carriesFiles(e)) return;
+      e.preventDefault();
+      e.dataTransfer!.dropEffect = 'copy';
+      drop.classList.add('dragging');
+    });
+    document.addEventListener('dragleave', (e) => {
+      if (!carriesFiles(e)) return;
+      over = Math.max(0, over - 1);
+      if (!over) unlight();
+    });
+    document.addEventListener('drop', (e) => {
+      if (!carriesFiles(e)) return;
+      e.preventDefault();
+      unlight();
       const file = e.dataTransfer?.files[0];
       if (file) {
         void chooseFile(file);
       }
-    };
+    });
+    // A file pasted anywhere on the page is chosen as if it had been picked; text pastes as usual.
+    document.addEventListener('paste', (e) => {
+      const file = e.clipboardData?.files[0];
+      if (!file) return;
+      e.preventDefault();
+      void chooseFile(file);
+    });
   }
   function clear(): void {
     // A pick still being sniffed or probed is dropped: chooseFile checks `choices` and `state.selectedFile`.

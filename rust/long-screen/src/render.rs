@@ -296,7 +296,9 @@ struct Pass {
     session: RenderSession,
     compositor: Compositor,
     graph: Option<PoseGraph>,
-    labels: Vec<u8>,
+    /// Pixel ownership per epoch; each step reads the plane of the frame it composites, and the finish reads the
+    /// first frame's.
+    atlas: crate::engine::layers::Atlas,
     metas: HashMap<String, Obj>,
     base: (u64, f64, f64),
     last_flush: f64,
@@ -425,7 +427,7 @@ impl Pass {
                     cache: &mut ctx.tiles.cache,
                     compositor: &mut self.compositor,
                     graph: self.graph.as_ref().unwrap(),
-                    labels: &self.labels,
+                    labels: &self.atlas.at(index).0,
                     now,
                 };
                 self.session.step(&mut io)
@@ -456,6 +458,23 @@ impl Pass {
                             }
                             if d.reused_exact_observation {
                                 row.set("reusedExactObservation", true);
+                            }
+                            if d.deformed {
+                                row.set("deformed", true);
+                            }
+                            if let Some(frame) = d.last_rest {
+                                row.set("lastRest", frame);
+                            }
+                            if !d.pieces.is_empty() {
+                                let pieces = d.pieces.iter().map(|p| {
+                                    Js::Obj(
+                                        Obj::new()
+                                            .with("top", p.top as f64)
+                                            .with("rows", p.rows as f64)
+                                            .with("dy", p.dy as f64),
+                                    )
+                                });
+                                row.set("pieces", Js::Arr(pieces.collect()));
                             }
                             Js::Obj(row)
                         })
@@ -533,7 +552,7 @@ impl Pass {
                         cache: &mut ctx.tiles.cache,
                         compositor: &mut self.compositor,
                         graph: self.graph.as_ref().ok_or("no pose graph")?,
-                        labels: &self.labels,
+                        labels: &self.atlas.at(0).0,
                         now,
                     };
                     self.session.step(&mut io)
@@ -581,9 +600,52 @@ impl Pass {
         }
     }
 
-    /// The framed print's chrome is the reference frame: the session paints the fixed regions' first frame without
-    /// transients over it, and the row is stored again. Presentation only: a failure is the warning a failed
-    /// reference write is at scan time.
+    fn save_bands(&mut self, ctx: &mut Ctx, finish: bool) {
+        for b in self.session.take_bands(finish) {
+            let key = format!("frame-band/{}/{}", b.canvas, b.edge.name());
+            if b.rows == 0 {
+                ctx.delete(&key);
+                continue;
+            }
+            let mut row = Obj::new().with("frame", b.frame).with("height", b.rows);
+            if let Some((x, y)) = b.settled_at {
+                let mut at = Obj::new().with("x", x as f64).with("y", y as f64);
+                if b.page_end {
+                    at.set("end", true);
+                }
+                row.set("settledAt", at);
+            }
+            if b.initial_rows != b.rows {
+                row.set("initialHeight", b.initial_rows);
+            }
+            if !b.rgba.is_empty() {
+                let stored_rows = b.rgba.len() / (ctx.info.width * 4);
+                match encode_png(&b.rgba, ctx.info.width as u32, stored_rows as u32) {
+                    Ok(image) => {
+                        row.set("image", Js::png(image));
+                    }
+                    Err(e) => {
+                        ctx.emit(&|l| {
+                            Obj::new()
+                                .with("code", "PRESENTATION_REFERENCE_FAILED")
+                                .with("severity", "warning")
+                                .with("message", error_text(&e))
+                                .with(
+                                    "action",
+                                    t(l, "diag.PRESENTATION_REFERENCE_FAILED.action", &[]),
+                                )
+                        });
+                        continue;
+                    }
+                }
+            }
+            ctx.put(&key, row);
+        }
+    }
+
+    /// Save the initial window context after fixed-region transient repair. Horizontal
+    /// bands chosen at other poses are stored separately by `save_bands`.
+    /// Report an unavailable context image through the presentation diagnostic.
     fn patch_reference(&mut self, ctx: &mut Ctx) {
         if !ctx.settings.framing_context() {
             return;
@@ -612,7 +674,17 @@ impl Pass {
             Ok(None) => {}
             Ok(Some(png)) => ctx.put(
                 "frame-reference",
-                Obj::new().with("frame", frame).with("image", Js::png(png)),
+                Obj::new()
+                    .with("frame", frame)
+                    .with_opt(
+                        "topFrame",
+                        Some(self.session.initial_band_source(false)).filter(|&f| f != 0),
+                    )
+                    .with_opt(
+                        "bottomFrame",
+                        Some(self.session.initial_band_source(true)).filter(|&f| f != 0),
+                    )
+                    .with("image", Js::png(png)),
             ),
             Err(e) => {
                 let message = e;
@@ -670,6 +742,7 @@ impl Pass {
         let result =
             self.composite(ctx, frame, plan, prev, next)
                 .and_then(|(observation, latest)| {
+                    self.save_bands(ctx, false);
                     ctx.put(&format!("observation/{}", pad(index)), observation);
                     ctx.rendered_frames = index + 1;
                     self.checkpoint_flush(ctx)?;
@@ -715,7 +788,7 @@ pub fn render(ctx: &mut Ctx, source: &mut dyn FrameSource) -> Result<(), String>
     ctx.phase = "rendering";
     ctx.status = "rendering";
     ctx.persist();
-    let (labels, counts) = ctx.atlas.clone().ok_or("no region atlas")?;
+    let atlas = ctx.atlas.clone().ok_or("no region atlas")?;
     let attachments = ctx
         .keys("attach/")
         .into_iter()
@@ -745,8 +818,20 @@ pub fn render(ctx: &mut Ctx, source: &mut dyn FrameSource) -> Result<(), String>
             },
             rect: r.rect,
             code: (i + 1) as u8,
-            owned_pixels: counts.get(i + 1).copied().unwrap_or(0) as f64,
+            owned_pixels: atlas.owned(i + 1).0,
+            owned_epochs: atlas.owned(i + 1).1,
+            until: r.until,
         })
+        // A nested container owns its parent's pixels, frame by frame through its placements' occlusions.
+        .chain(ctx.nested.iter().map(|n| RenderRegion {
+            id: n.id.clone(),
+            kind: RegionKind::Moving,
+            rect: ctx.regions[n.parent].rect,
+            code: (n.parent + 1) as u8,
+            owned_pixels: atlas.owned(n.parent + 1).0,
+            owned_epochs: atlas.owned(n.parent + 1).1,
+            until: None,
+        }))
         .collect();
     let mut session = RenderSession::new(RenderConfig {
         width: ctx.info.width,
@@ -756,6 +841,9 @@ pub fn render(ctx: &mut Ctx, source: &mut dyn FrameSource) -> Result<(), String>
         regions,
         attachments,
     });
+    if ctx.settings.framing_context() {
+        session.enable_frame_bands();
+    }
     // Every stored plan, for where each canvas's page ends (elastic overscroll).
     for key in ctx.keys("plan/") {
         if let (Some(Js::Obj(row)), Ok(index)) = (ctx.get(&key), key["plan/".len()..].parse()) {
@@ -776,7 +864,7 @@ pub fn render(ctx: &mut Ctx, source: &mut dyn FrameSource) -> Result<(), String>
         session,
         compositor,
         graph: None,
-        labels,
+        atlas,
         metas: HashMap::new(),
         base: (ctx.skipped_paints, ctx.tile_total, ctx.observed_pixels),
         last_flush: 0.0,
@@ -862,6 +950,7 @@ pub fn render(ctx: &mut Ctx, source: &mut dyn FrameSource) -> Result<(), String>
     if outcome.is_ok() && ctx.rendered_frames > 0 {
         pass.finish(ctx);
         pass.patch_reference(ctx);
+        pass.save_bands(ctx, true);
     }
     // The page's `finally`: release the temporal indexes, then store what is still owed.
     pass.compositor.dispose();

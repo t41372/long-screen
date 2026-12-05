@@ -86,6 +86,8 @@ export class RunContext {
   scan?: ScanSession;
   pauseWaiters: (() => void)[] = [];
   processed = 0;
+  /** The solve pass's progress so far, over both of its runs (`solve.ts`): it never goes back. */
+  solveProgress = 0;
   regions: Region[] = [];
   timings: Record<string, number> = {};
   /** Adds the source's latest decode timing (`FrameSource.stats`) to `timings` under `stage`. */
@@ -101,6 +103,8 @@ export class RunContext {
   /** Built once at the end of scan(), read by solve()/render()/Compositor for the rest of the run. Owns a
    *  core-resident label plane (`atlas.resident`); disposed exactly once, in run()'s finally. */
   atlas?: RegionAtlas;
+  /** Ordinary registration partition, when a floating footer changes ownership. Released at the end of solve. */
+  registration?: { atlas: RegionAtlas; regions: Region[]; codes: number[] };
   source: FrameSource;
   computer: AnalysisComputer;
   /** Integer analysis factor: analysis pixels × factor = native pixels, exactly. Provisional until scan() sees the

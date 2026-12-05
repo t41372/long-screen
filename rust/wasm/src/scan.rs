@@ -5,7 +5,7 @@
 //!   a step: u32 flags (1 duplicate, 2 first frame, 4 initial field layout, 8 has a features row); the motion field
 //!   (`write_field`); with a features row, u32 count, then x/y pairs (i16), scores (f32) and descriptors (8 × u32);
 //!   then the diagnostics (`diagnostic.rs`);
-//!   a finish: the diagnostics, then the regions (`regions::write_finished`).
+//!   a finish: the diagnostics, then the ownership regions, and optionally the registration codes and regions.
 
 use crate::bytes::{take, Out};
 use crate::diagnostic::write_diagnostics;
@@ -224,6 +224,13 @@ pub extern "C" fn ls_scan_finish(handle: u32, manual: u32, manual_count: u32) ->
     let mut w = Out::default();
     write_diagnostics(&mut w, &done.diagnostics);
     write_finished(&mut w, done.regions);
+    w.u8(done.registration.is_some() as u8);
+    if let Some(layout) = done.registration {
+        for code in layout.codes {
+            w.u32(code as u32);
+        }
+        write_finished(&mut w, layout.regions);
+    }
     s.out = w.0;
     s.out.len() as i32
 }
