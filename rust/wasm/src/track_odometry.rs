@@ -17,9 +17,9 @@ use long_screen::kernels::track;
 const TRACK_ODOMETRY_OUT_BYTES: usize = 104;
 
 /// `track.ts::odometry` fused into one call — `matchFeatures` + `translationHypotheses` + the audit
-/// filter/sort + up to 6 native refinements with the velocity prior + rival detection + confidence, falling
-/// back (only when no hypothesis refines below the native-error threshold) to the analysis-grid difference
-/// sample that decides `static` vs `lost`. `previous`/`current` are full native RGBA frames
+/// filter/sort + up to 6 native refinements with the velocity prior, followed by rescue and the analysis-grid
+/// difference sample when rigid verification fails. The engine can pass a carried reference row directly.
+/// This standalone entry point uses the default reference at the center of the window. `previous`/`current` are full native RGBA frames
 /// (`image_width × image_height × 4` bytes); `previous_gray`/`g` are analysis-resolution luma
 /// (`gray_width × gray_height` bytes). `region == 0` means "no region" (the difference-sample fallback then
 /// treats every sample as contained, matching `Region::contains`'s own no-mask shortcut — every `'moving'`
@@ -128,6 +128,7 @@ pub extern "C" fn ls_track_odometry(
         f,
         radius: radius as i32,
         mask,
+        reference: None,
         roi: read_rect(roi_bytes),
         rect: read_rect(rect_bytes),
         region: region_defs.as_ref().map(|defs| &defs[0]),
@@ -145,6 +146,7 @@ pub extern "C" fn ls_track_odometry(
             height: gh,
             data: g_bytes,
         },
+        band_reference: None,
         velocity: (vx, vy),
         previous_features: &previous_features,
         own_features: &own_features,

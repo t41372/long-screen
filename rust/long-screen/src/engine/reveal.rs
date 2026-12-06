@@ -32,6 +32,7 @@
 use crate::engine::diagnostic::{Diagnostic, Severity, Value};
 use crate::engine::tiles::{Tile, TileCache, TileKey, QUALITY_BLOCK};
 use crate::kernels::geometry::{js_round, Rect};
+use crate::kernels::lag::Piece;
 use crate::kernels::reveal::blocks::{BlockWrite, Deferred, Kind};
 use crate::kernels::reveal::run::{admitted, canvas_bytes, layer_bytes, Decision, Reveal};
 use crate::kernels::reveal::CanvasView;
@@ -73,6 +74,12 @@ pub struct ObservedDecision {
     pub skip: bool,
     pub skipped: bool,
     pub occlusions: Vec<Rect>,
+    /// The region's rows were out of their places (`deformed` on the decision): see [`Decision::deformed`].
+    pub deformed: bool,
+    /// `lastRest` on the decision: see [`Decision::last_rest`].
+    pub last_rest: Option<u32>,
+    /// `pieces` on the decision: see [`Decision::pieces`].
+    pub pieces: Vec<Piece>,
 }
 
 /// What a [`Step::NeedMemory`] is for: every canvas and layer with the decoded frames, or the write pass's per-pixel
@@ -189,9 +196,21 @@ fn block_tile(gx: i64, gy: i64, size: usize) -> (i32, i32, usize, usize) {
     )
 }
 
-/// Writes one world block of `tile` (16 rows of RGBA from `row`). With `masked`, pixels whose alpha is not 255 keep
-/// the canvas. Kinds that settle a block clear its provisional bits and conflicts and raise its quality; per-pixel
-/// fallback values keep the compositor's owner frame.
+/// Which pixels of a block [`write_block`] copies.
+#[derive(Clone, Copy)]
+enum Pixels {
+    /// All of them.
+    Whole,
+    /// Those whose alpha is 255; the others keep the canvas (deferred per-pixel values).
+    Opaque,
+    /// One bit per column of each row (`BlockWrite::rows`): the part of a block a page resting at its edge shows.
+    Rows([u16; QUALITY_BLOCK]),
+}
+
+/// Writes one world block of `tile` (16 rows of RGBA from `row`), the pixels `pixels` picks. Kinds that settle a block
+/// clear the written pixels' provisional bits; a block written whole also has its conflicts cleared and its quality
+/// raised. A block written whole from one frame is owned by it; per-pixel fallback values and a block written in part
+/// keep the owner frame they had.
 fn write_block<'a>(
     tile: &mut Tile,
     size: usize,
@@ -199,13 +218,18 @@ fn write_block<'a>(
     frame: u32,
     kind: Kind,
     row: impl Fn(usize) -> &'a [u8],
-    masked: bool,
+    pixels: Pixels,
 ) {
     let settled = matches!(kind, Kind::Coherent | Kind::Component | Kind::Edge);
+    let whole = !matches!(pixels, Pixels::Rows(_));
     for r in 0..QUALITY_BLOCK {
+        // A row with nothing to copy is not read: it may lie past the frame's last row.
+        if matches!(pixels, Pixels::Rows(rows) if rows[r] == 0) {
+            continue;
+        }
         let src = row(r);
         let p = (ly + r) * size + lx;
-        if !masked {
+        if matches!(pixels, Pixels::Whole) {
             // A whole row of an opaque frame: the alpha comes with it, and the row's 16 coverage/provisional bits are
             // two whole bytes (blocks start on a multiple of 16 pixels).
             tile.pixels[p * 4..(p + QUALITY_BLOCK) * 4].copy_from_slice(&src[..QUALITY_BLOCK * 4]);
@@ -218,7 +242,11 @@ fn write_block<'a>(
             continue;
         }
         for x in 0..QUALITY_BLOCK {
-            if src[x * 4 + 3] != 255 {
+            let take = match pixels {
+                Pixels::Rows(rows) => rows[r] & (1 << x) != 0,
+                _ => src[x * 4 + 3] == 255,
+            };
+            if !take {
                 continue;
             }
             let q = p + x;
@@ -232,10 +260,10 @@ fn write_block<'a>(
     }
     let b = (ly / QUALITY_BLOCK) * (size / QUALITY_BLOCK) + lx / QUALITY_BLOCK;
     // A whole block copied from one frame is owned by it; per-pixel fallback values keep the compositor's owner.
-    if kind != Kind::Fallback {
+    if kind != Kind::Fallback && whole {
         tile.owner[b] = frame.wrapping_add(1);
     }
-    if settled {
+    if settled && whole {
         tile.conflicts[b] = 0;
         tile.quality[b] = tile.quality[b].max(REVEALED_QUALITY);
     }
@@ -400,7 +428,10 @@ impl RevealSession {
                 layer_bytes(w as usize, h as usize) as f64
             })
             .sum();
-        canvases + layers + (RING_FRAMES * self.width * self.height * 4) as f64
+        // The ring, and per layer the first frame of a run resting at a page edge (`blocks::Rest`).
+        canvases
+            + layers
+            + ((RING_FRAMES + self.layers.len()) * self.width * self.height * 4) as f64
     }
 
     /// The answer to [`Step::NeedMemory`]: whether the bytes fit, and the core's current size in bytes (reported in
@@ -492,6 +523,12 @@ impl RevealSession {
                     x: js_round(d.x) as i64,
                     y: js_round(d.y) as i64,
                     occlusions,
+                    deformed: d.deformed,
+                    last_rest: d.last_rest,
+                    pieces: d.pieces.clone(),
+                    at_rest: false,
+                    reference: false,
+                    sprung: false,
                 },
                 d.skipped,
             ));
@@ -649,7 +686,7 @@ impl RevealSession {
             let tile = cache.get_mut(id).unwrap();
             for wr in &copies.groups[copies.at].1 {
                 let (_, _, lx, ly) = block_tile(wr.gx, wr.gy, size);
-                let (sx, sy) = (wr.sx as usize, wr.sy as usize);
+                let (sx, sy, shift) = (wr.sx as usize, wr.sy, wr.shift);
                 write_block(
                     tile,
                     size,
@@ -657,10 +694,11 @@ impl RevealSession {
                     wr.frame,
                     wr.kind,
                     |row| {
-                        let at = ((sy + row) * w + sx) * 4;
+                        let y = sy + row as i64 + shift.map_or(0, |s| s[row] as i64);
+                        let at = (y as usize * w + sx) * 4;
                         &source[at..at + QUALITY_BLOCK * 4]
                     },
-                    false,
+                    wr.rows.map_or(Pixels::Whole, Pixels::Rows),
                 );
             }
             cache.mark_dirty(id, now);
@@ -897,7 +935,7 @@ impl RevealSession {
                         d.frame,
                         d.kind,
                         |row| &d.rgba[row * QUALITY_BLOCK * 4..(row + 1) * QUALITY_BLOCK * 4],
-                        true,
+                        Pixels::Opaque,
                     );
                     cache.mark_dirty(id, now);
                     *at += 1;
@@ -952,6 +990,10 @@ impl RevealSession {
                     .map(|((d, _), _)| d)
                     .collect();
             }
+        }
+        if let Some(run) = self.run.as_mut() {
+            run.page_edges(&plans);
+            run.rest_canvases(&mut plans);
         }
         self.plans = plans;
     }

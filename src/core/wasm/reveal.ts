@@ -8,6 +8,7 @@ import type { CoreExports } from './exports.ts';
 import { ByteReader, ByteWriter } from './bytes.ts';
 import { type EngineDiagnostic, readDiagnostic } from './diagnostic.ts';
 import { FreeGuard, type Resident } from './memory.ts';
+import type { Piece } from './render.ts';
 import type { TileCacheHandle } from './tiles.ts';
 
 /** The four frame-major passes, in order. */
@@ -30,6 +31,9 @@ export interface RevealObservedDecision {
   canvasId: string;
   placement: { layer: string; x: number; y: number; skip?: boolean; occlusions?: Rect[] };
   skipped?: boolean;
+  deformed?: boolean;
+  lastRest?: number;
+  pieces?: Piece[];
 }
 /** The counters of the `reveal-summary` row, in its field order. */
 export interface RevealSummary {
@@ -94,7 +98,11 @@ export class RevealSessionHandle {
     const w = new ByteWriter().u32(frame).u32(decisions.length);
     for (const d of decisions) {
       const p = d.placement, occlusions = p.occlusions || [];
-      w.str(d.canvasId ?? '').str(p.layer ?? '').f64(p.x).f64(p.y).bool(!!p.skip).bool(!!d.skipped).u32(occlusions.length);
+      const pieces = d.pieces || [];
+      w.str(d.canvasId ?? '').str(p.layer ?? '').f64(p.x).f64(p.y).bool(!!p.skip).bool(!!d.skipped).bool(!!d.deformed)
+        .i32(d.lastRest ?? -1).u32(pieces.length);
+      for (const piece of pieces) w.i32(piece.top).i32(piece.rows).i32(piece.dy);
+      w.u32(occlusions.length);
       for (const r of occlusions) w.f64(r.x).f64(r.y).f64(r.width).f64(r.height);
     }
     const [ptr, len] = w.place(this.core);

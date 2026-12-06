@@ -33,6 +33,9 @@ use crate::engine::compositor::{
     CompositeError, Compositor, CompositorDiagnostic, Frame, Placement, Step as CompositorStep,
 };
 use crate::engine::diagnostic::{Diagnostic, Severity, Value};
+use crate::engine::framing::edges::{
+    self, band_rows, touches_edge, BandSnapshot, EdgeCapture, FirstBand,
+};
 use crate::engine::overscroll::{self, Overscroll};
 use crate::engine::pose_graph::{PoseGraph, PoseGraphError};
 use crate::engine::tiles::{TileCache, TileKey};
@@ -41,6 +44,7 @@ use crate::kernels::consistency::{
 };
 use crate::kernels::fixed_history::FixedHistory;
 use crate::kernels::geometry::{js_round, Rect};
+use crate::kernels::lag::{self, Springs, Strip};
 use crate::kernels::raster::fixed_update;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -78,6 +82,22 @@ pub struct RenderRegion {
     /// Its code in the atlas label plane and how many pixels the atlas gives it.
     pub code: u8,
     pub owned_pixels: f64,
+    /// How many pixels each later atlas gives it, from that atlas's first frame on, ascending
+    /// (`kernels::regions::RegionEpoch`); empty when one atlas serves the whole run.
+    pub owned_epochs: Vec<(u32, f64)>,
+    /// A fixed region's canvas takes no observation after this frame (`kernels::regions::RegionOut::until`).
+    pub until: Option<u32>,
+}
+
+impl RenderRegion {
+    /// The pixels the atlas in effect at `frame` gives the region.
+    pub fn owned_at(&self, frame: u32) -> f64 {
+        self.owned_epochs
+            .iter()
+            .rev()
+            .find(|(from, _)| *from <= frame)
+            .map_or(self.owned_pixels, |(_, owned)| *owned)
+    }
 }
 
 /// One placement of a stored plan (`plan/<frame>`), in the row's field order. `skip` and `occlusions` are absent
@@ -151,6 +171,26 @@ pub struct RenderDecision {
     pub skipped: bool,
     /// Written as `reusedExactObservation: true` when set, absent otherwise.
     pub reused_exact_observation: bool,
+    /// The region's rows were out of their places when this frame was placed: they moved apart on some step before it
+    /// and have not stood still since (`kernels::lag::Springs`; docs/ARCHITECTURE.md §七 "弹簧滞后"). Written as
+    /// `deformed: true` when set, absent otherwise.
+    pub deformed: bool,
+    /// On a deformed decision: the last frame before the rows left their places that showed them at rest
+    /// (`kernels::lag::Springs::last_rest`), if the layer had one. Written as `lastRest: <frame>` when set.
+    pub last_rest: Option<u32>,
+    /// On a deformed decision: runs of the frame's screen rows painted `dy` rows beyond the placement, put back on the
+    /// page as it last rested and as the frames since grew it (`kernels::lag::track`, `pieces_of`); the rows a run leaves show the background row next
+    /// to it, or nothing at the region's edge (`kernels::lag::source_rows`); every other row is painted at the
+    /// placement.
+    pub pieces: Vec<lag::Piece>,
+}
+
+/// What [`RenderSession::lag_step`] found of a moving placement's step from the previous frame.
+enum Lag {
+    /// The poses' step and the strips measured at it.
+    Measured((i64, i64), Vec<Strip>),
+    /// The poses moved while the rows were out of their places: nothing to measure.
+    Moved,
 }
 
 /// The `observation/<frame>` row.
@@ -430,7 +470,7 @@ enum Stage {
     /// Shortcuts decided.
     Decide(Resolved, bool),
     /// Painting: the current frame, then (moving regions) both neighbours and the mask, then the compositor.
-    Paint(Paint),
+    Paint(Box<Paint>),
 }
 
 struct Paint {
@@ -442,6 +482,24 @@ struct Paint {
     /// Lines left out past the page's edges ([`crate::kernels::overscroll::SIDES`] order), once measured.
     overscroll: Option<[u16; 4]>,
     begun: bool,
+    /// For a moving region, once its step is measured: whether its rows are out of their places, and since when
+    /// ([`RenderDecision::last_rest`]).
+    deformed: bool,
+    last_rest: Option<u32>,
+    /// The rows of a deformed frame put back on the page as it last rested ([`RenderDecision::pieces`]). The frame is
+    /// painted as it shows the page with them put back (`shown`: its pixels and the atlas labels, row by row from
+    /// [`lag::source_rows`]); the consistency mask and the occlusions (`moved`: those over a piece's rows, where its
+    /// rows land) go with the rows.
+    pieces: Vec<lag::Piece>,
+    /// The pixels of the pieces whose strips matched the page that show what the page held before this frame, as runs
+    /// (screen row, first column, end column; [`PageAtRest::track`]): the consistency mask, which compares the frame with
+    /// its neighbours at the step between their poses where a piece's rows do not sit, holds them consistent
+    /// ([`lag::mark`]). The rest of a piece's rows, carried with it, keep what the mask says.
+    confirmed: Vec<(i64, i64, i64)>,
+    shown: Option<Box<(Vec<u8>, Vec<u8>)>>,
+    moved: Vec<Rect>,
+    /// The rows the pieces leave at the region's top and bottom edges, which show nothing ([`lag::left_at_edges`]).
+    left: [i64; 2],
 }
 
 struct FrameJob {
@@ -456,6 +514,7 @@ struct FrameJob {
 /// What the session knows about one fixed region's states over the run.
 struct FixedState {
     history: FixedHistory,
+    band_witnesses: [Option<FirstBand>; 2],
     /// Frames that placed the region, and those of them that settled some block into a new state.
     frames: u32,
     settled: u32,
@@ -487,6 +546,11 @@ pub struct RenderSession {
     finish: Option<FinishJob>,
     last: Option<(u32, f64)>,
     previous: HashMap<String, Resolved>,
+    /// Per moving region: whether its rows are out of their places.
+    springs: HashMap<String, Springs>,
+    /// Per moving region: the page as the frame it last rested at showed it, a candidate while that rest is one step
+    /// old, and the reference once it is two ([`Springs::settled`]).
+    rested: HashMap<String, PageAtRest>,
     votes: VotingWindow,
     metas: HashMap<String, CanvasMeta>,
     missing_meta: Option<String>,
@@ -496,6 +560,10 @@ pub struct RenderSession {
     events: Vec<Diagnostic>,
     job: Option<FrameJob>,
     overscroll: Overscroll,
+    edge_capture: Option<EdgeCapture>,
+    band_epoch: Option<usize>,
+    band_rows: [usize; 2],
+    ready_bands: Vec<BandSnapshot>,
 }
 
 impl RenderSession {
@@ -525,6 +593,8 @@ impl RenderSession {
             finish: None,
             last: None,
             previous: HashMap::new(),
+            springs: HashMap::new(),
+            rested: HashMap::new(),
             votes: VotingWindow::default(),
             metas: HashMap::new(),
             missing_meta: None,
@@ -534,7 +604,81 @@ impl RenderSession {
             events: Vec::new(),
             job: None,
             overscroll: Overscroll::default(),
+            edge_capture: None,
+            band_epoch: None,
+            band_rows: [0; 2],
+            ready_bands: Vec::new(),
         }
+    }
+
+    /// Capture context only when the host will build framed prints.
+    pub fn enable_frame_bands(&mut self) {
+        if self.regions.iter().any(|r| {
+            edges::EDGES
+                .iter()
+                .any(|&e| touches_edge(r, e, self.width, self.height))
+        }) {
+            self.edge_capture = Some(EdgeCapture::default());
+            self.overscroll.enable_band_edges();
+        }
+    }
+
+    /// Completed strips to encode and store. A zero-height winner removes a previous strip.
+    pub fn take_bands(&mut self, finish: bool) -> Vec<BandSnapshot> {
+        if finish {
+            if let Some(c) = &mut self.edge_capture {
+                self.ready_bands.extend(c.finish());
+            }
+        }
+        std::mem::take(&mut self.ready_bands)
+    }
+
+    fn capture_bands(&mut self, job: &FrameJob, labels: &[u8]) -> Option<RenderStep> {
+        let capture = self.edge_capture.as_mut()?;
+        let frame = job.input.index;
+        let epoch = self
+            .regions
+            .first()?
+            .owned_epochs
+            .partition_point(|(start, _)| *start <= frame);
+        if self.band_epoch != Some(epoch) {
+            self.band_rows = band_rows(&self.regions, labels, self.width, self.height);
+            if frame == 0 {
+                capture.remember_initial(self.band_rows);
+            }
+            self.band_epoch = Some(epoch);
+        }
+        for d in &job.decisions {
+            let r = &self.regions[*self.region_index.get(&d.placement.layer)?];
+            if r.kind != RegionKind::Moving || d.skipped || d.placement.skipped() {
+                continue;
+            }
+            let rows = self.band_rows;
+            let pose = crate::kernels::overscroll::Pose {
+                frame,
+                x: js_round(d.placement.x) as i64,
+                y: js_round(d.placement.y) as i64,
+            };
+            let rgba = self
+                .ring
+                .get(frame as i64)
+                .map(|slot| self.ring.slots[slot].pixels.as_slice());
+            let Some(ready) = capture.observe(
+                &r.id,
+                &d.canvas_id,
+                pose,
+                self.overscroll.band_edges(&d.canvas_id),
+                self.overscroll.band_ends(&d.canvas_id),
+                rows,
+                self.width,
+                self.height,
+                rgba,
+            ) else {
+                return Some(RenderStep::NeedFrame(frame));
+            };
+            self.ready_bands.extend(ready);
+        }
+        None
     }
 
     /// Hands over a stored plan before the first frame is rendered: the session reads every plan's moving-region
@@ -551,8 +695,9 @@ impl RenderSession {
 
     /// Sizes the tile cache for this pass: the memory setting less what the pass itself holds (the ring's frames
     /// and the frame-sized planes around them, each fixed region's saved copy and history, 8 MB of headroom), then
-    /// raised to what one frame paints. Returns the `MEMORY_BUDGET_RAISED` diagnostic (info) when it had to raise the limit:
-    /// `from`, `to` and `mb` for the message, and a `{ budgetMB, tiles, raisedBy }` detail.
+    /// raised to what one frame paints. The pages the moving regions are tracked on ([`PageAtRest`]) come off it as they
+    /// grow and go ([`TileCache::hold`]). Returns the `MEMORY_BUDGET_RAISED` diagnostic (info) when it had to raise the
+    /// limit: `from`, `to` and `mb` for the message, and a `{ budgetMB, tiles, raisedBy }` detail.
     pub fn configure_tiles(&self, cache: &mut TileCache, memory_mb: f64) -> Option<Diagnostic> {
         let fixed_bytes = self
             .regions
@@ -562,9 +707,12 @@ impl RenderSession {
                 n + r.rect.width.ceil() * r.rect.height.ceil() * 4.0 + FixedHistory::bytes(r.rect)
             });
         let (w, h) = (self.width as f64, self.height as f64);
+        let band_bytes = self.edge_capture.as_ref().map_or(0., |_| {
+            edges::reserved_bytes(&self.regions, self.width, self.height)
+        });
         cache.configure_budget(
             memory_mb,
-            w * h * 5.0 + fixed_bytes + 8.0 * 1024.0 * 1024.0 + w * h * 4.0,
+            w * h * 5. + fixed_bytes + band_bytes + 8. * 1024. * 1024. + w * h * 4.,
         );
         let areas: Vec<(f64, f64)> = self
             .regions
@@ -719,7 +867,7 @@ impl RenderSession {
             Ok(RenderStep::Done(_)) => {}
             Ok(_) => self.job = Some(job),
             Err(_) => {
-                if matches!(job.stage, Stage::Paint(Paint { begun: true, .. })) {
+                if matches!(&job.stage, Stage::Paint(paint) if paint.begun) {
                     io.compositor.cancel();
                 }
                 self.missing_meta = None;
@@ -760,6 +908,13 @@ impl RenderSession {
             } else {
                 state.history.first(limit)
             });
+            if let Some(first) = &state.first {
+                for w in state.band_witnesses.iter_mut().flatten() {
+                    let target = &first[w.range.clone()];
+                    w.verified = state.history.frame0()[w.range.clone()] != *target
+                        && w.confirms(target, limit);
+                }
+            }
             if dynamic && self.previous.contains_key(&region.id) {
                 regions.push(at);
             }
@@ -801,11 +956,31 @@ impl RenderSession {
             };
             if let (Some(first), Some(from)) = (&state.first, state.history.first_frame()) {
                 if from == frame {
-                    changed |= state.history.paint(first, rgba, width, height);
+                    changed |= state.history.paint_with(rgba, width, height, |i| {
+                        for w in state.band_witnesses.iter().flatten() {
+                            if w.range.contains(&i) {
+                                return if w.verified {
+                                    w.pixels[i - w.range.start]
+                                } else {
+                                    state.history.frame0()[i]
+                                };
+                            }
+                        }
+                        first[i]
+                    });
                 }
             }
         }
         changed
+    }
+
+    /// Actual observation used to remove a transient from a first-frame band.
+    pub fn initial_band_source(&self, bottom: bool) -> u32 {
+        self.states
+            .values()
+            .filter_map(|s| s.band_witnesses[usize::from(bottom)].as_ref())
+            .find(|w| w.verified)
+            .map_or(0, |w| w.frame)
     }
 
     fn run_finish(&mut self, io: &mut RenderIo) -> Result<RenderStep, RenderError> {
@@ -843,7 +1018,7 @@ impl RenderSession {
                             canvas: p.canvas.clone(),
                             region: region.rect,
                             code: region.code,
-                            owned_pixels: region.owned_pixels,
+                            owned_pixels: region.owned_at(frame_index),
                             x: p.x,
                             y: p.y,
                             frame: frame_index,
@@ -918,6 +1093,9 @@ impl RenderSession {
     fn run(&mut self, job: &mut FrameJob, io: &mut RenderIo) -> Result<RenderStep, RenderError> {
         loop {
             let Some(raw) = job.input.plan.placements.get(job.placement) else {
+                if let Some(need) = self.capture_bands(job, io.labels) {
+                    return Ok(need);
+                }
                 return Ok(RenderStep::Done(FrameOutcome {
                     observation: Observation {
                         frame: job.input.index,
@@ -966,8 +1144,14 @@ impl RenderSession {
                         return Ok(RenderStep::NeedMeta(canvas));
                     }
                     let region = &self.regions[self.region(&raw.layer)?];
+                    // Past a fixed region's `until`, the frame shows something other than the bar the region was
+                    // learned for (it sprang away, or was dismissed): the canvas keeps what it has, as it does
+                    // for a frame that repeats the one before.
                     let unchanged = job.input.plan.duplicate
-                        && self.previous.get(&raw.layer).is_some_and(|last| *last == p);
+                        && self.previous.get(&raw.layer).is_some_and(|last| *last == p)
+                        || region.kind == RegionKind::Fixed
+                            && region.until.is_some_and(|until| index > until)
+                            && self.fixed.contains_key(&region.id);
                     job.stage = if region.kind == RegionKind::Fixed && !unchanged {
                         Stage::Fixed(p)
                     } else {
@@ -1007,6 +1191,19 @@ impl RenderSession {
                             region.id.clone(),
                             FixedState {
                                 history: FixedHistory::new(region.rect),
+                                band_witnesses: edges::EDGES.map(|e| {
+                                    if self.edge_capture.is_some() && index == 0 {
+                                        FirstBand::new(
+                                            region,
+                                            e,
+                                            io.labels,
+                                            self.width,
+                                            self.height,
+                                        )
+                                    } else {
+                                        None
+                                    }
+                                }),
                                 frames: 0,
                                 settled: 0,
                                 first: None,
@@ -1019,16 +1216,35 @@ impl RenderSession {
                     self.previous.insert(raw.layer.clone(), p.clone());
                     if let Some(state) = self.states.get_mut(&raw.layer) {
                         state.frames += 1;
+                        if !state.history.closed()
+                            && self.regions[self.region_index[&raw.layer]]
+                                .owned_epochs
+                                .first()
+                                .is_none_or(|(start, _)| index < *start)
+                        {
+                            for w in state.band_witnesses.iter_mut().flatten() {
+                                let saved =
+                                    &self.fixed[&raw.layer][w.range.start * 4..w.range.end * 4];
+                                w.observe(index, unchanged, saved);
+                            }
+                        }
                     }
                     if !unchanged {
-                        job.stage = Stage::Paint(Paint {
+                        job.stage = Stage::Paint(Box::new(Paint {
                             p,
                             current: None,
                             neighbours: None,
                             masked: false,
                             overscroll: None,
                             begun: false,
-                        });
+                            deformed: false,
+                            last_rest: None,
+                            pieces: Vec::new(),
+                            confirmed: Vec::new(),
+                            shown: None,
+                            moved: Vec::new(),
+                            left: [0, 0],
+                        }));
                         continue;
                     }
                     let moving = self.regions[self.region(&raw.layer)?].kind == RegionKind::Moving;
@@ -1048,8 +1264,26 @@ impl RenderSession {
                     let left_out = self.overscroll.reuse(&raw.layer, at);
                     let region = self.regions[self.region(&raw.layer)?].rect;
                     let placement = placed(&raw, &p, overscroll::strips(region, left_out));
-                    let mut d = decision(p.canvas, placement, Some((0.0, 0.0, 0.0)));
+                    let mut d = decision(p.canvas.clone(), placement, Some((0.0, 0.0, 0.0)));
                     d.reused_exact_observation = true;
+                    if moving {
+                        let springs = self.springs.entry(raw.layer.clone()).or_default();
+                        springs.rest(index);
+                        d.deformed = springs.deformed;
+                        d.last_rest = springs.deformed.then_some(springs.last_rest).flatten();
+                        let region_at = self.region(&raw.layer)?;
+                        self.rest_on_repeat(&raw, &p, io.labels, region_at);
+                        // The repeat shows the frame it repeats: its rows are where that frame's pieces put them.
+                        let pose = (js_round(p.x) as i64, js_round(p.y) as i64);
+                        let page = self.rested.get(&raw.layer);
+                        if d.deformed || page.is_some_and(|page| page.tracking) {
+                            d.pieces = page
+                                .and_then(|page| page.painted.as_ref())
+                                .filter(|last| last.pose == pose && last.canvas == p.canvas)
+                                .map(|last| last.pieces.clone())
+                                .unwrap_or_default();
+                        }
+                    }
                     job.decisions.push(d);
                     job.placement += 1;
                 }
@@ -1156,6 +1390,31 @@ impl RenderSession {
             }
         }
         if moving && !paint.masked {
+            let before = self.springs.get(&raw.layer).copied().unwrap_or_default();
+            let measured = self.lag_step(raw, paint, current, io.labels, region_at, &before);
+            let springs = self.springs.entry(raw.layer.clone()).or_default();
+            match measured {
+                Some(Lag::Measured(step, strips)) => springs.observe(index, step, &strips),
+                Some(Lag::Moved) => springs.moved(),
+                None => {}
+            }
+            paint.deformed = springs.deformed;
+            paint.last_rest = springs.deformed.then_some(springs.last_rest).flatten();
+            let (resting, settled, deformed) =
+                (springs.resting(), springs.settled(), springs.deformed);
+            (paint.pieces, paint.confirmed) = self.register_step(
+                raw,
+                paint,
+                index,
+                current,
+                io.labels,
+                region_at,
+                (resting, settled, deformed),
+            );
+            // The pages the moving regions are tracked on grow and go with the frames: what they hold comes off what
+            // the budget leaves the tiles.
+            io.cache
+                .hold(self.rested.values().map(PageAtRest::bytes).sum::<usize>() as f64);
             let neighbours = paint.neighbours.as_ref().unwrap();
             let region = &self.regions[region_at];
             let own = vote(job.votes[0].as_deref(), &region.id)?;
@@ -1192,6 +1451,42 @@ impl RenderSession {
                 },
                 &mut self.mask,
             );
+            lag::mark(&paint.confirmed, self.width, &mut self.mask);
+            if !paint.pieces.is_empty() {
+                let r = region.rect;
+                let (y0, y1) = (r.y.ceil() as i64, (r.y + r.height).floor() as i64);
+                let rows = lag::source_rows(&paint.pieces, y0, y1);
+                let (size, columns) = (
+                    (self.width, self.height),
+                    (r.x.ceil() as i64, (r.x + r.width).floor() as i64),
+                );
+                let pixels = &self.ring.slots[current].pixels;
+                paint.shown = Some(Box::new((
+                    lag::shifted(pixels, 4, size, columns, y0, &rows),
+                    lag::shifted(io.labels, 1, size, columns, y0, &rows),
+                )));
+                self.mask = lag::shifted(&self.mask, 1, size, columns, y0, &rows);
+                paint.moved =
+                    lag::moved_occlusions(raw.occlusions.as_deref().unwrap_or(&[]), &rows, y0);
+                paint.left = lag::left_at_edges(&rows);
+                // Rows a piece leaves at the region's edge show nothing.
+                let mut y = y0;
+                while y < y1 {
+                    if rows[(y - y0) as usize] >= 0 {
+                        y += 1;
+                        continue;
+                    }
+                    let from = y;
+                    while y < y1 && rows[(y - y0) as usize] < 0 {
+                        y += 1;
+                    }
+                    paint.moved.push(Rect {
+                        y: from as f64,
+                        height: (y - from) as f64,
+                        ..r
+                    });
+                }
+            }
             paint.masked = true;
         }
         if paint.overscroll.is_none() {
@@ -1204,6 +1499,7 @@ impl RenderSession {
         if !paint.begun {
             let mut occlusions = raw.occlusions.clone().unwrap_or_default();
             occlusions.extend(strips.iter().copied());
+            occlusions.extend(paint.moved.iter().copied());
             io.compositor
                 .begin(
                     io.cache,
@@ -1211,7 +1507,7 @@ impl RenderSession {
                         canvas: paint.p.canvas.clone(),
                         region: region.rect,
                         code: region.code,
-                        owned_pixels: region.owned_pixels,
+                        owned_pixels: region.owned_at(index),
                         x: paint.p.x,
                         y: paint.p.y,
                         frame: index,
@@ -1235,11 +1531,15 @@ impl RenderSession {
             paint.begun = true;
         }
         debug_assert_eq!(self.ring.slots[current].index, index as i64);
+        let (rgba, labels) = match &paint.shown {
+            Some(shown) => (&shown.0[..], &shown.1[..]),
+            None => (&self.ring.slots[current].pixels[..], io.labels),
+        };
         let frame = Frame {
-            rgba: &self.ring.slots[current].pixels,
+            rgba,
             width: self.width,
             height: self.height,
-            labels: io.labels,
+            labels,
             consistent: (moving || fixed).then_some(&self.mask[..]),
         };
         let outcome = match io.compositor.step(io.cache, &frame, io.now) {
@@ -1264,7 +1564,15 @@ impl RenderSession {
         }
         let canvas = paint.p.canvas.clone();
         if let Some(meta) = self.metas.get_mut(&canvas) {
-            let placed_rect = overscroll::trim(s.bounds, left_out);
+            // Neither the lines past the page's edges nor the rows a piece leaves at the region's edge show the page.
+            let [top, bottom, left, right] = left_out;
+            let shown = [
+                top.max(paint.left[0]),
+                bottom.max(paint.left[1]),
+                left,
+                right,
+            ];
+            let placed_rect = overscroll::trim(s.bounds, shown);
             if placed_rect.width > 0.0 {
                 meta.bounds = union(meta.bounds, placed_rect);
             }
@@ -1277,16 +1585,161 @@ impl RenderSession {
         }
         self.counters.tiles += s.tiles as f64;
         self.counters.observed_pixels += s.added as f64;
+        let painted = (s.added as f64, s.conflicts as f64, s.uncertain as f64);
+        let canvas = paint.p.canvas.clone();
         self.mark_dirty(&canvas);
         if moving {
             job.latest = Some(canvas.clone());
         }
-        job.decisions.push(decision(
-            canvas,
-            placed(raw, &paint.p, strips),
-            Some((s.added as f64, s.conflicts as f64, s.uncertain as f64)),
-        ));
+        let mut d = decision(canvas, placed(raw, &paint.p, strips), Some(painted));
+        d.deformed = paint.deformed;
+        d.last_rest = paint.last_rest;
+        d.pieces = std::mem::take(&mut paint.pieces);
+        job.decisions.push(d);
         Ok(None)
+    }
+
+    /// Keeps the page as the region's frames show it ([`PageAtRest`]), and from the region's first deformed frame on the
+    /// page's canvas returns each frame's rows put back on that page ([`lag::track`]), with the pixels of them that show
+    /// what the page held before the frame ([`PageAtRest::track`]): none before, or when the region has not rested on
+    /// this canvas.
+    #[allow(clippy::too_many_arguments)]
+    fn register_step(
+        &mut self,
+        raw: &PlanPlacement,
+        paint: &Paint,
+        index: u32,
+        current: usize,
+        labels: &[u8],
+        region_at: usize,
+        (resting, settled, deformed): (bool, bool, bool),
+    ) -> (Vec<lag::Piece>, Vec<(i64, i64, i64)>) {
+        let pose = (js_round(paint.p.x) as i64, js_round(paint.p.y) as i64);
+        let region = &self.regions[region_at];
+        let shown = lag::Shown {
+            rgba: &self.ring.slots[current].pixels,
+            width: self.width,
+            height: self.height,
+            labels,
+            code: region.code,
+            region: region.rect,
+            occlusions: raw.occlusions.as_deref().unwrap_or(&[]),
+            noise: self.noise,
+        };
+        let page = self.rested.entry(raw.layer.clone()).or_default();
+        page.painted = Some(Painted {
+            frame: index,
+            pose,
+            canvas: paint.p.canvas.clone(),
+            pieces: Vec::new(),
+        });
+        if !resting {
+            page.rest_taken = false;
+        }
+        if !(page.tracking && page.on(&paint.p.canvas)) {
+            page.step(resting, settled, pose, &paint.p.canvas, || {
+                Some(lag::Page::capture(&shown, pose))
+            });
+        }
+        if !page.on(&paint.p.canvas) || !(deformed || page.tracking) {
+            return (Vec::new(), Vec::new());
+        }
+        page.tracking = true;
+        let (pieces, confirmed) = page.track(&shown, pose, settled);
+        if let Some(painted) = page.painted.as_mut() {
+            painted.pieces = pieces.clone();
+        }
+        (pieces, confirmed)
+    }
+
+    /// For a frame that repeats the one before at the same pose ([`Stage::Decide`]): once the rows stand still, keeps the
+    /// page as the last frame the region painted showed it there, if that frame is still in the ring (the repeat shows
+    /// the same pixels); while the region is tracked, a rest of two steps takes that frame into the page as one, and the
+    /// repeats show it so ([`PageAtRest::track`]).
+    fn rest_on_repeat(
+        &mut self,
+        raw: &PlanPlacement,
+        p: &Resolved,
+        labels: &[u8],
+        region_at: usize,
+    ) {
+        let Some(springs) = self.springs.get(&raw.layer) else {
+            return;
+        };
+        let (resting, settled) = (springs.resting(), springs.settled());
+        let pose = (js_round(p.x) as i64, js_round(p.y) as i64);
+        let page = self.rested.entry(raw.layer.clone()).or_default();
+        let slot = page
+            .painted
+            .as_ref()
+            .filter(|last| last.pose == pose && last.canvas == p.canvas)
+            .and_then(|last| self.ring.get(last.frame as i64));
+        let region = &self.regions[region_at];
+        let (ring, width, height, noise) = (&self.ring, self.width, self.height, self.noise);
+        let shown = |slot: usize| lag::Shown {
+            rgba: &ring.slots[slot].pixels,
+            width,
+            height,
+            labels,
+            code: region.code,
+            region: region.rect,
+            occlusions: raw.occlusions.as_deref().unwrap_or(&[]),
+            noise,
+        };
+        if page.tracking && page.on(&p.canvas) {
+            if let Some(slot) = slot.filter(|_| settled && !page.rest_taken) {
+                let (pieces, _) = page.track(&shown(slot), pose, true);
+                if let Some(painted) = page.painted.as_mut() {
+                    painted.pieces = pieces;
+                }
+            }
+            return;
+        }
+        page.step(resting, settled, pose, &p.canvas, || {
+            Some(lag::Page::capture(&shown(slot?), pose))
+        });
+    }
+
+    /// A moving placement's step from the previous frame, when that frame placed the region on the same canvas, with its
+    /// strips measured against that frame as far as the region's `springs` need ([`Springs::needs`]).
+    fn lag_step(
+        &self,
+        raw: &PlanPlacement,
+        paint: &Paint,
+        current: usize,
+        labels: &[u8],
+        region_at: usize,
+        springs: &Springs,
+    ) -> Option<Lag> {
+        let n = paint.neighbours.as_ref()?[0]
+            .as_ref()
+            .filter(|n| n.resolved.canvas == paint.p.canvas)?;
+        let step = (
+            js_round(paint.p.x) as i64 - js_round(n.resolved.x) as i64,
+            js_round(paint.p.y) as i64 - js_round(n.resolved.y) as i64,
+        );
+        let Some(measure) = springs.needs(step) else {
+            return Some(Lag::Moved);
+        };
+        let region = &self.regions[region_at];
+        let strips = lag::strips(
+            &lag::Pair {
+                previous: &self.ring.slots[n.slot?].pixels,
+                current: &self.ring.slots[current].pixels,
+                width: self.width,
+                height: self.height,
+                labels,
+                code: region.code,
+                region: region.rect,
+                previous_occlusions: &n.occlusions,
+                current_occlusions: raw.occlusions.as_deref().unwrap_or(&[]),
+                step,
+                noise: self.noise,
+                skip: springs.failed,
+            },
+            measure,
+        );
+        Some(Lag::Measured(step, strips))
     }
 
     /// The lines a moving-region placement leaves out past its canvas's page edges (none for other regions),
@@ -1510,6 +1963,9 @@ fn decision(
         uncertain_pixels: uncertain,
         skipped: pixels.is_none(),
         reused_exact_observation: false,
+        deformed: false,
+        last_rest: None,
+        pieces: Vec::new(),
     }
 }
 
@@ -1531,3 +1987,161 @@ fn union(a: Rect, b: Rect) -> Rect {
 mod fixed_tests;
 #[cfg(test)]
 mod tests;
+
+/// The page as a moving region's frames at rest show it ([`RenderSession::register_step`]): the frame that began the
+/// current rest, and the one that began the last rest that lasted two steps; and the last frame the region painted,
+/// with its pose, canvas and pieces.
+#[derive(Default)]
+struct PageAtRest {
+    candidate: Option<((i64, i64), String, lag::Page)>,
+    reference: Option<((i64, i64), String, lag::Page)>,
+    /// Whether the current rest has been captured.
+    taken: bool,
+    painted: Option<Painted>,
+    /// From the region's first deformed frame on the reference's canvas on: every frame of the region there is tracked
+    /// on the reference, which grows by what they show ([`PageAtRest::track`]) instead of being taken again at a rest.
+    tracking: bool,
+    /// The last tracked frame's bubbles, in canvas rows at its pose: (top, rows, offset) ([`lag::track`]).
+    previous: Vec<(i64, i64, i32)>,
+    /// Whether the current rest has been taken into the page while tracked.
+    rest_taken: bool,
+    /// Whether a frame since the region last settled was torn ([`lag::track_torn`]).
+    torn: bool,
+}
+
+/// The last frame a moving region painted: its index, pose, canvas and pieces.
+struct Painted {
+    frame: u32,
+    pose: (i64, i64),
+    canvas: String,
+    pieces: Vec<lag::Piece>,
+}
+
+impl PageAtRest {
+    /// One step of the region, placed at `pose` on `canvas`: `resting` when its rows stood still in their places for the
+    /// last step ([`Springs::resting`]), `settled` for the last two ([`Springs::settled`]). A rest's first step takes
+    /// the frame as the candidate (`capture`), a step that is not still drops it, and a rest's second step makes it the
+    /// reference. A rest where the reference was taken is taken again: the page may have changed while it stood still
+    /// (a link preview loading).
+    fn step(
+        &mut self,
+        resting: bool,
+        settled: bool,
+        pose: (i64, i64),
+        canvas: &str,
+        capture: impl FnOnce() -> Option<lag::Page>,
+    ) {
+        if !resting {
+            (self.candidate, self.taken) = (None, false);
+            return;
+        }
+        if !self.taken {
+            self.candidate = capture().map(|r| (pose, canvas.to_string(), r));
+            self.taken = self.candidate.is_some();
+        }
+        if settled {
+            if let Some(c) = self.candidate.take() {
+                self.reference = Some(c);
+                (self.tracking, self.rest_taken, self.torn) = (false, false, false);
+                self.previous.clear();
+            }
+        }
+    }
+
+    /// The bytes its pages hold ([`lag::Page::bytes`]).
+    fn bytes(&self) -> usize {
+        [&self.candidate, &self.reference]
+            .into_iter()
+            .flatten()
+            .map(|(_, _, page)| page.bytes())
+            .sum()
+    }
+
+    /// Whether the reference is on `canvas`.
+    fn on(&self, canvas: &str) -> bool {
+        self.reference.as_ref().is_some_and(|(_, c, _)| c == canvas)
+    }
+
+    /// Whether the page takes what a tracked frame shows ([`lag::Page::extend`]): not from a `torn` frame
+    /// ([`lag::track_torn`]), nor from any frame after one until the region has `settled`, whether or not that rest
+    /// matched the page (springy-thread's last rest starts past the page's end).
+    fn takes(&mut self, torn: bool, settled: bool) -> bool {
+        if settled {
+            self.torn = false;
+        }
+        self.torn |= torn;
+        !self.torn
+    }
+
+    /// Tracks a frame of the region at `pose` on the reference ([`lag::track`]): its pieces, and the pixels of the
+    /// bubbles it found on the page that show, where its pieces paint them ([`lag::landed`]), what the page held before
+    /// this frame ([`lag::confirmed`]), as runs. Pixels the frame adds to the page are not among them: held against the
+    /// page after that, they matched themselves (a card the rest showed the top of, its lower rows and the scroll
+    /// indicator over them on screen for the first time, all marked consistent). A frame whose rows stood still for two
+    /// steps (`settled`) is the page at rest: it moves as one ([`lag::rest_offset`]) and replaces the page's rows the
+    /// first time ([`lag::Page::rest`]). Any other frame adds what the page lacks, as its pieces put it back
+    /// ([`lag::Page::extend`]), until a frame is torn ([`lag::track_torn`]): its rows lag in bands, not as its bubbles,
+    /// and so may the frames around it by less than a strip tells apart (springy-thread frames 9 and 11, a row or two
+    /// off, which then moved the rigid frames 42–47), so the page takes nothing more until the region settles
+    /// ([`PageAtRest::takes`]). Each frame's bubbles are where the next one is looked for.
+    fn track(
+        &mut self,
+        shown: &lag::Shown,
+        pose: (i64, i64),
+        settled: bool,
+    ) -> (Vec<lag::Piece>, Vec<(i64, i64, i64)>) {
+        let Some((_, _, page)) = self.reference.as_ref() else {
+            return (Vec::new(), Vec::new());
+        };
+        let lag::Tracked {
+            placed,
+            pieces,
+            torn,
+        } = lag::track_torn(shown, pose, page, &self.previous);
+        let takes = self.takes(torn, settled);
+        let Some((_, _, page)) = self.reference.as_mut() else {
+            return (Vec::new(), Vec::new());
+        };
+        let r = shown.region;
+        let (y0, y1) = (
+            (r.y.ceil() as i64).max(0),
+            ((r.y + r.height).floor() as i64).min(shown.height as i64),
+        );
+        let rigid = settled
+            .then(|| lag::rest_offset(shown, page, pose, &placed))
+            .flatten();
+        if let Some(d) = rigid {
+            if !self.rest_taken {
+                page.rest(shown, pose, d);
+                self.rest_taken = true;
+            }
+            self.previous = vec![(y0 + pose.1, y1 - y0, d)];
+            let pieces = (d != 0)
+                .then_some(lag::Piece {
+                    top: y0,
+                    rows: y1 - y0,
+                    dy: d,
+                })
+                .into_iter()
+                .collect();
+            return (pieces, Vec::new());
+        }
+        let found: Vec<(i64, i64, i32)> = placed
+            .iter()
+            .filter(|p| p.found != lag::Found::Placed)
+            .map(|p| (p.top, p.rows, p.dy))
+            .collect();
+        // Held to the page where the frame paints them: render moves the rows, and the mask with them, by these pieces.
+        let (ry0, ry1) = (r.y.ceil() as i64, (r.y + r.height).floor() as i64);
+        let painted = lag::landed(&found, &lag::source_rows(&pieces, ry0, ry1), ry0);
+        let confirmed = lag::confirmed(shown, pose, &page.trusted(), &painted);
+        if takes {
+            page.extend_by(shown, pose, &placed, &pieces);
+        }
+        self.previous = placed
+            .iter()
+            .map(|p| (p.top + pose.1, p.rows, p.dy))
+            .collect();
+        (pieces, confirmed)
+    }
+}

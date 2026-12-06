@@ -3,7 +3,9 @@
 //! `phase` supplies the additional evidence and geometry support used only after a phase rescue is needed.
 //! The historical TS implementations remain parity references for unchanged paths.
 
+mod bands;
 mod keyframes;
+pub mod nested;
 mod odometry;
 mod phase;
 mod reacquire;
@@ -153,3 +155,6 @@ mod tests {
         assert!(region_zoom(true, &enough).is_some());
     }
 }
+
+#[cfg(test)]
+mod bands_tests;

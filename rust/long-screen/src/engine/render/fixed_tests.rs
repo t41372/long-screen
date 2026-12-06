@@ -31,6 +31,8 @@ fn band(height: usize) -> (Vec<RenderRegion>, Vec<u8>) {
             rect: rect(0.0, 0.0, W as f64, height as f64),
             code: 1,
             owned_pixels: (W * height) as f64,
+            owned_epochs: Vec::new(),
+            until: None,
         },
         RenderRegion {
             id: "m".into(),
@@ -38,6 +40,8 @@ fn band(height: usize) -> (Vec<RenderRegion>, Vec<u8>) {
             rect: rect(0.0, height as f64, W as f64, (H - height) as f64),
             code: 2,
             owned_pixels: (W * (H - height)) as f64,
+            owned_epochs: Vec::new(),
+            until: None,
         },
     ];
     let labels = (0..W * H)
@@ -300,6 +304,35 @@ fn a_fading_band_settles_on_its_final_state() {
     let mut host = Host::new(labels, frames);
     host.render(&mut session(regions));
     assert_eq!(host.wrong(16, 200), Vec::new(), "the band froze mid-fade");
+}
+
+#[test]
+fn a_band_stops_at_its_until_frame() {
+    // The bar the band was learned for is there for six frames; then the band shows something else, steadily (the
+    // window sprang and the recording stopped, or the bar was dismissed). With `until` at the last frame that
+    // showed the bar, the canvas keeps the bar; without it, the last consistent look wins, as for any fixed band.
+    let frames = || -> Vec<Vec<u8>> {
+        [200, 200, 200, 200, 200, 200, 90, 90, 90, 90]
+            .into_iter()
+            .map(|v| frame(16, v))
+            .collect()
+    };
+    let (mut regions, labels) = band(16);
+    let mut host = Host::new(labels.clone(), frames());
+    host.render(&mut session(regions.clone()));
+    assert_eq!(
+        host.wrong(16, 90),
+        Vec::new(),
+        "without until, the last look"
+    );
+    regions[0].until = Some(5);
+    let mut host = Host::new(labels, frames());
+    host.render(&mut session(regions));
+    assert_eq!(
+        host.wrong(16, 200),
+        Vec::new(),
+        "the canvas took a frame past until"
+    );
 }
 
 #[test]

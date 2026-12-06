@@ -309,6 +309,19 @@ impl FixedHistory {
     /// Writes [`FixedHistory::first`] into a frame-sized `rgba` at the region's pixels; returns whether any byte
     /// changed.
     pub fn paint(&self, first: &[u32], rgba: &mut [u8], width: usize, height: usize) -> bool {
+        self.paint_with(rgba, width, height, |i| first[i])
+    }
+
+    /// Paint only first-epoch owned pixels. A horizontal context band can
+    /// supply a witnessed complete observation while side panes keep their
+    /// usual transient-cleaned first epoch.
+    pub(crate) fn paint_with(
+        &self,
+        rgba: &mut [u8],
+        width: usize,
+        height: usize,
+        pixel: impl Fn(usize) -> u32,
+    ) -> bool {
         let mut changed = false;
         for y in 0..self.h {
             let sy = self.y0 + y as i64;
@@ -322,7 +335,7 @@ impl FixedHistory {
                     continue;
                 }
                 let at = (sy as usize * width + sx as usize) * 4;
-                let v = first[i].to_le_bytes();
+                let v = pixel(i).to_le_bytes();
                 if rgba[at..at + 4] != v {
                     rgba[at..at + 4].copy_from_slice(&v);
                     changed = true;

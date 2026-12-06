@@ -7,6 +7,7 @@ use crate::engine::catalog::Param;
 use crate::engine::reveal::{
     ObservedDecision, Outcome, Pass, RevealCanvas, RevealLayer, RevealSession, Step, PASSES,
 };
+use crate::kernels::lag::Piece;
 use crate::solve::kind_str;
 use crate::source::FrameSource;
 use crate::value::{detail, read_rect, Js, Obj, Typed};
@@ -40,6 +41,26 @@ fn decisions_of(row: &Obj) -> Vec<ObservedDecision> {
                 y: num("y"),
                 skip: p.is_some_and(|p| p.bool("skip")),
                 skipped: d.bool("skipped"),
+                deformed: d.bool("deformed"),
+                last_rest: d
+                    .get("lastRest")
+                    .map(Js::num)
+                    .filter(|n| *n >= 0.0)
+                    .map(|n| n as u32),
+                pieces: d
+                    .get("pieces")
+                    .and_then(Js::as_arr)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Js::as_obj)
+                            .map(|p| Piece {
+                                top: p.num("top") as i64,
+                                rows: p.num("rows") as i64,
+                                dy: p.num("dy") as i32,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
                 occlusions: p
                     .and_then(|p| p.get("occlusions"))
                     .and_then(Js::as_arr)
@@ -91,7 +112,8 @@ fn sweep(
     let name = pass_name(pass);
     let message = ctx.tr(&format!("progress.reveal.{name}"), &[]);
     let offset = PASSES.iter().position(|p| *p == pass).unwrap_or(0) as f64;
-    let labels = ctx.atlas.as_ref().ok_or("no region atlas")?.0.clone();
+    let atlas = ctx.atlas.clone().ok_or("no region atlas")?;
+    let mut last = 0;
     let (width, height) = (ctx.info.width, ctx.info.height);
     let started = Instant::now();
     let (mut core_ms, mut write_ms, mut wait_ms, mut upload_ms, mut converted) =
@@ -125,8 +147,9 @@ fn sweep(
             }
             upload_ms += ms(mark);
             let mark = Instant::now();
+            last = frame.index;
             session
-                .push_frame(frame.index, Some(&labels))
+                .push_frame(frame.index, Some(&atlas.at(frame.index).0))
                 .map_err(|e| format!("{e:?}"))?;
             core_ms += ms(mark);
             let mark = Instant::now();
@@ -143,7 +166,7 @@ fn sweep(
         }
     }
     session
-        .end_pass(Some(&labels))
+        .end_pass(Some(&atlas.at(last).0))
         .map_err(|e| format!("{e:?}"))?;
     until(ctx, session, clock, |s| matches!(s, Step::PassDone(_)))?;
     ctx.timing(&format!("reveal.{name}MS"), ms(started));
@@ -164,10 +187,19 @@ pub fn reveal(ctx: &mut Ctx, source: &mut dyn FrameSource) -> Result<(), String>
         .keys("canvas/")
         .into_iter()
         .filter_map(|k| match ctx.get(&k) {
-            Some(Js::Obj(m)) if m.str("kind") == Some("moving") => Some(RevealCanvas {
-                id: m.str("id").unwrap_or_default().to_string(),
-                bounds: m.get("bounds").and_then(read_rect)?,
-            }),
+            // A nested container's canvas is a print of its own: its parent already leaves its rectangle out.
+            Some(Js::Obj(m))
+                if m.str("kind") == Some("moving")
+                    && !ctx
+                        .nested
+                        .iter()
+                        .any(|n| Some(n.id.as_str()) == m.str("layer")) =>
+            {
+                Some(RevealCanvas {
+                    id: m.str("id").unwrap_or_default().to_string(),
+                    bounds: m.get("bounds").and_then(read_rect)?,
+                })
+            }
             _ => None,
         })
         .collect();

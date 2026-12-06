@@ -12,7 +12,7 @@
 //! converted, the frame-reference image).
 
 use crate::engine::diagnostic::{Diagnostic, Severity};
-use crate::engine::layers::{ManualRegion, RegionLearner};
+use crate::engine::layers::{ManualRegion, RegionLearner, RegistrationLayout};
 use crate::kernels::features::{extract_features, match_features, Feature, MAX_FEATURES_DEFAULT};
 use crate::kernels::layers::{Field, FieldMotion};
 use crate::kernels::motion::{self, Gray, MatchPoints, Motion, MotionField, MOTION_CELL};
@@ -128,6 +128,7 @@ impl std::error::Error for ScanError {}
 /// The run's regions and the diagnostics about their shape.
 pub struct ScanRegions {
     pub regions: Vec<RegionOut>,
+    pub registration: Option<RegistrationLayout>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -328,14 +329,14 @@ impl ScanSession {
             .expect("step_motion runs with a previous frame");
         let field = estimate(&previous, current, aw, ah)?;
         if informative_field(&field) {
-            self.learn(&field, &previous, current);
+            self.learn(&field, &previous, current, true);
             self.baseline = Some(current.clone());
         } else if let Some(baseline) = self.baseline.clone() {
             let gap = current.index - baseline.index;
             if gap >= LONG_BASELINE_MIN_GAP {
                 let long = estimate(&baseline, current, aw, ah)?;
                 if informative_field(&long) {
-                    self.learn(&long, &baseline, current);
+                    self.learn(&long, &baseline, current, false);
                     self.baseline = Some(current.clone());
                 } else if gap > LONG_BASELINE_MAX_GAP {
                     self.baseline = Some(current.clone());
@@ -345,7 +346,8 @@ impl ScanSession {
         Ok(field)
     }
 
-    fn learn(&mut self, field: &MotionField, from: &Observed, to: &Observed) {
+    /// Feeds one field to the region learner; `consecutive` when it spans two consecutive frames (not a long baseline).
+    fn learn(&mut self, field: &MotionField, from: &Observed, to: &Observed, consecutive: bool) {
         let motions: Vec<FieldMotion> = field
             .motions
             .iter()
@@ -372,17 +374,22 @@ impl ScanSession {
             self.width,
             self.height,
         ));
-        self.learner
-            .add(&learner_field, &from.gray, &to.gray, native);
+        if consecutive {
+            self.learner
+                .add_consecutive(to.index, &learner_field, &from.gray, &to.gray, native);
+        } else {
+            self.learner
+                .add(&learner_field, &from.gray, &to.gray, native);
+        }
     }
 
     /// Builds the run's regions (none when no frame was analysed) from the learned evidence, or from `manual` when
     /// the run has hand-placed regions, and the diagnostics about the resulting layout.
     pub fn finish(&self, manual: &[ManualRegion]) -> ScanRegions {
-        let regions = if self.analysed == 0 {
-            Vec::new()
+        let (regions, registration) = if self.analysed == 0 {
+            (Vec::new(), None)
         } else {
-            self.learner.finish(
+            self.learner.finish_layouts(
                 self.width as f64,
                 self.height as f64,
                 manual,
@@ -392,6 +399,7 @@ impl ScanSession {
         let diagnostics = region_diagnostics(&regions, manual.len());
         ScanRegions {
             regions,
+            registration,
             diagnostics,
         }
     }

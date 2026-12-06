@@ -3,8 +3,9 @@
 //! block-aware audit, up to 6 native refinements + rival detection + confidence, falling back to the
 //! difference sample that decides `static` vs `lost`.
 
+use super::bands::measure_bands;
 use crate::kernels::features::{match_features, Feature};
-use crate::kernels::geometry::{js_ceil, js_hypot, Rect};
+use crate::kernels::geometry::{js_ceil, js_hypot, js_round, Rect};
 use crate::kernels::motion::{
     audit_translation, refine_native_at, sampling_insensitive_error, screen_fixed_split_error,
     select_native_points, translation_hypotheses, Gray, MatchPoints, NativeRefinement, Point,
@@ -28,16 +29,42 @@ pub struct ContentChange {
 }
 
 /// A measured step kept behind anchor re-acquisition and relocalization. It may recover a
-/// phase-sensitive native rejection or an overlap that the interior registration window missed.
+/// phase-sensitive native rejection, a non-rigid vertical step, or an overlap the registration window missed.
 /// The caller uses it only where the frame would otherwise start a new fragment.
 pub struct Rescue {
-    /// This rescue has additional phase and spatial evidence; registration may use a separate support window.
-    pub phase_support: bool,
+    pub evidence: RescueEvidence,
     pub delta: (f64, f64),
     pub confidence: f64,
     pub ambiguous: bool,
     pub weak_step: bool,
     pub step_error: f64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum RescueEvidence {
+    Rigid,
+    /// Low-contrast phase and spatial evidence can enable a separate support window.
+    Phase,
+    /// The accepted strips measured this interval of vertical offsets in native pixels.
+    Bands {
+        vertical_range: (i32, i32),
+        reference_row: f64,
+    },
+}
+
+impl Rescue {
+    /// Compare an anchor to the measured body offsets when an adjacent pair deforms.
+    pub fn contradicts_anchor(&self, implied: (f64, f64)) -> bool {
+        let mut measured = self.delta;
+        if let RescueEvidence::Bands {
+            vertical_range: (low, high),
+            ..
+        } = self.evidence
+        {
+            measured.1 = implied.1.clamp(low as f64, high as f64);
+        }
+        super::reacquisition_contradicts_rescue(implied, measured)
+    }
 }
 
 pub struct OdometryEstimate {
@@ -68,6 +95,10 @@ pub struct OdometryInputs<'a> {
     pub f: f64,
     pub radius: i32,
     pub mask: Option<(&'a [u8], u8)>,
+    /// Where the previous frame's pixels may be read, when that is not `mask`: a nested container
+    /// (`engine::solve::Nest`) shares its parent's labels but showed its content only inside last frame's clip,
+    /// and a row that scrolled in from outside it would be scored against the parent's pixels there.
+    pub reference: Option<(&'a [u8], u8)>,
     pub roi: Rect,
     pub rect: Rect,
     pub region: Option<&'a Region>,
@@ -78,6 +109,8 @@ pub struct OdometryInputs<'a> {
     pub previous_gray: Gray<'a>,
     pub g: Gray<'a>,
     pub velocity: (f64, f64),
+    /// The preceding observation's native row of the tracked page reference, when available.
+    pub band_reference: Option<f64>,
     pub previous_features: &'a [Feature],
     pub own_features: &'a [Feature],
     /// Carried in from before this call; returned unchanged on the `Static`/`Lost` branches, exactly as the
@@ -126,8 +159,14 @@ fn rescuable(n: &NativeRefinement) -> bool {
 /// either. Their insensitive cost is 0–12.5 (median 0.17) at the plain mean's offset and 22.8–34.7 more than two
 /// pixels away; on the same recording at full size the plain mean tracks 392 of the 393 steps. The insensitive
 /// cost's bottom is flat within a pixel, so the plain mean still places the step.
-fn measured_between_pixels(error: f64, runner_up: f64) -> bool {
-    error < TRACKED_ERROR && runner_up >= TRACKED_ERROR && runner_up > RESCUE_SEPARATION * error
+pub(super) fn measured_between_pixels(error: f64, runner_up: f64) -> bool {
+    error < TRACKED_ERROR && clear_of(error, runner_up)
+}
+
+/// Whether a rival offset misses the tracked bar and costs [`RESCUE_SEPARATION`] times as much as a measured one: the
+/// runner-up bar of [`measured_between_pixels`].
+pub(super) fn clear_of(error: f64, rival: f64) -> bool {
+    rival >= TRACKED_ERROR && rival > RESCUE_SEPARATION * error
 }
 
 /// Whether a step is measured once the region may hold a screen-fixed part ([`screen_fixed_split_error`]): the offset
@@ -153,6 +192,7 @@ pub fn odometry(inputs: OdometryInputs) -> OdometryEstimate {
         f,
         radius,
         mask,
+        reference,
         roi,
         rect,
         region,
@@ -163,11 +203,14 @@ pub fn odometry(inputs: OdometryInputs) -> OdometryEstimate {
         previous_gray,
         g,
         velocity,
+        band_reference: _,
         previous_features,
         own_features,
         confidence,
     } = inputs;
 
+    // The native points are chosen in this frame (`mask`); their shifted partners are read from the previous one.
+    let reference = reference.or(mask);
     let raw_matches = match_features(previous_features, own_features, true);
     let match_points: Vec<MatchPoints> = raw_matches
         .iter()
@@ -249,7 +292,7 @@ pub fn odometry(inputs: OdometryInputs) -> OdometryEstimate {
         )
     };
     let mut refined: Vec<_> = scored
-        .into_iter()
+        .iter()
         .take(6)
         .map(|(m, audit)| {
             let n = refine_native_at(
@@ -261,7 +304,7 @@ pub fn odometry(inputs: OdometryInputs) -> OdometryEstimate {
                     x: m.x * f,
                     y: m.y * f,
                 },
-                mask,
+                reference,
                 radius,
                 &points,
             );
@@ -285,7 +328,7 @@ pub fn odometry(inputs: OdometryInputs) -> OdometryEstimate {
                     image_width as usize,
                     image_height as usize,
                     (best_n.x, best_n.y),
-                    mask,
+                    reference,
                     radius,
                     &points,
                 );
@@ -358,7 +401,11 @@ pub fn odometry(inputs: OdometryInputs) -> OdometryEstimate {
                 };
             }
             rescue = Some(Rescue {
-                phase_support,
+                evidence: if phase_support {
+                    RescueEvidence::Phase
+                } else {
+                    RescueEvidence::Rigid
+                },
                 delta,
                 confidence,
                 ambiguous,
@@ -384,7 +431,7 @@ pub fn odometry(inputs: OdometryInputs) -> OdometryEstimate {
                     image_width as usize,
                     image_height as usize,
                     (n.x, n.y),
-                    mask,
+                    reference,
                     radius,
                     &points,
                 );
@@ -409,13 +456,58 @@ pub fn odometry(inputs: OdometryInputs) -> OdometryEstimate {
                 * if ambiguous { 0.6 } else { 1.0 }
                 * if weak_step { 0.5 } else { 1.0 };
             rescue = Some(Rescue {
-                phase_support: false,
+                evidence: RescueEvidence::Rigid,
                 delta: (n.x as f64, n.y as f64),
                 confidence,
                 ambiguous,
                 weak_step,
                 step_error: n.error,
             });
+        }
+    }
+
+    // Existing broad measurements still win. A measurement of rows that moved by different offsets can replace a
+    // weak, thin-overlap guess, because it must explain most of the region (`measure_bands`).
+    if inputs.reference.is_none()
+        && rescue
+            .as_ref()
+            .is_none_or(|r| r.weak_step || r.delta == (0.0, 0.0))
+    {
+        // The search starts from a proposal that keeps most of the region in view; the native pieces decide.
+        let broad = |audit: &crate::kernels::motion::Audit| audit.overlap > 0.5;
+        if let Some(&(m, _, ref n, _)) = refined
+            .iter()
+            .filter(|(m, audit, _, _)| broad(audit) && !m.ambiguous)
+            .max_by_key(|(m, _, _, _)| (m.unique, m.support))
+        {
+            let seed = (n.x, js_round(m.y * f));
+            // The native shortlist ranks by an error that can favor a thin false match.
+            // Keep the broad alternatives from the audit, including those below the cut.
+            let competitors: Vec<_> = scored
+                .iter()
+                .filter(|(other, audit)| !std::ptr::eq(other, m) && broad(audit))
+                .map(|(other, _)| {
+                    let x = refined
+                        .iter()
+                        .find(|(model, _, _, _)| std::ptr::eq(*model, other))
+                        .map_or_else(|| js_round(other.x * f), |(_, _, estimate, _)| estimate.x);
+                    (x, js_round(other.y * f))
+                })
+                .filter(|&other| other != seed)
+                .collect();
+            if let Some(step) = measure_bands(inputs, &points, seed, &competitors) {
+                rescue = Some(Rescue {
+                    evidence: RescueEvidence::Bands {
+                        vertical_range: step.vertical_range,
+                        reference_row: step.reference_row,
+                    },
+                    delta: (step.delta.0 as f64, step.delta.1 as f64),
+                    confidence: m.confidence.max(0.05) * libm::exp(-n.error / 20.0),
+                    ambiguous: false,
+                    weak_step: false,
+                    step_error: n.error,
+                });
+            }
         }
     }
 
@@ -559,6 +651,7 @@ mod tests {
             f: f as f64,
             radius: 3.max(f.div_ceil(2) as i32 + 1),
             mask: None,
+            reference: None,
             roi: Rect {
                 x: 0.0,
                 y: 0.0,
@@ -587,6 +680,7 @@ mod tests {
                 data: &b,
             },
             velocity: (0.0, 0.0),
+            band_reference: None,
             previous_features: &previous_features,
             own_features: &own_features,
             confidence: 1.0,

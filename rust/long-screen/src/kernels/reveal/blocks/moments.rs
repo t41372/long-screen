@@ -518,6 +518,7 @@ mod tests {
                 index,
                 &main,
                 &mut Vec::new(),
+                super::super::Rest::default(),
             );
             if index == 4 {
                 assert!(
@@ -588,6 +589,7 @@ mod tests {
                 index,
                 &main,
                 &mut Vec::new(),
+                super::super::Rest::default(),
             );
             assert_eq!(
                 output.components.len(),

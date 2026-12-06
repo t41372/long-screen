@@ -115,15 +115,15 @@ Deno.test('layers: sub-analysis-pixel scrolling still separates a fixed header v
 });
 // F7 end-to-end: a 1080p-class desktop capture whose HEIGHT is not an exact multiple of the analysis factor
 // (1082 / 4 = 270.5, matching 'factor4' in scenarios.ts but with a non-divisible height), run through the whole
-// scan → solve → render pipeline, not just LayerLearner.finish() in isolation. The path is monotonic (unlike
-// 'factor4', which reverses direction): a reversal deep in repeating 'cards' content lands the frame-to-frame
-// odometry on a period-aliased candidate ~670px away — reproducible identically at the divisible height 1080
-// and with other world seeds, i.e. a pre-existing motion-matching ambiguity unrelated to factor divisibility —
-// and would make this test assert something it isn't measuring.
+// scan → solve → render pipeline, not just LayerLearner.finish() in isolation. The path reverses deep in repeating
+// 'cards' content, as 'factor4' does. This exact recording (seed 8181, height 1082) once landed the frame-to-frame
+// odometry on a period-aliased candidate ~670px away (issue #4; the same at height 1080 and with other seeds), so
+// the path here used to stay monotonic; since the 2026-10 tracking fixes every placement is exact, and the test now
+// guards that.
 function factor4NonDivisibleScenario(): Scenario {
   const RW = 1920, RH = 1082, RH_HEADER = 80;
   const world = makeWorld(2400, 2600, 8181, 'cards', 4);
-  const path = linearPath([{ x: 0, y: 0 }, { x: 200, y: 900 }, { x: 400, y: 1500 }], [14, 12]);
+  const path = linearPath([{ x: 0, y: 0 }, { x: 200, y: 900 }, { x: 400, y: 300 }], [14, 12]);
   return {
     name: 'factor4-non-divisible',
     description: '桌面横屏，高度不能被分析因子整除 (1082 / 4)。',
@@ -474,10 +474,14 @@ Deno.test('geometry: a no-overlap jump that tracks back into view attaches to th
     assertEquals(result.missing, 0);
     assertEquals(result.invented, 0);
     assertEquals(result.mismatched, 0);
-    const fragment = run.canvases.find((c) => c.layer === result.regionId && c.fragment > 0);
-    assert(fragment, 'no fragment canvas was ever created');
-    assertEquals(fragment!.attachedTo, result.mainCanvas.id);
-    assertEquals(fragment!.tileCount, 0, 'an attached fragment must hold no tiles of its own');
+    // The fragment rendered onto the main canvas as a whole, so it never holds a pixel of its own: its canvas row is
+    // dropped when it attaches (an empty 0×0 "unplaced fragment" would otherwise be listed in the app's canvases, the
+    // offline viewer and the result package), and attach/ keeps the record. Only canvases that exist are counted.
+    const attachment = await run.store.get<{ id: string; target: string }>(`attach/${(attach.detail as { id: string }).id}`);
+    assert(attachment, 'the attachment is recorded');
+    assertEquals(attachment!.target, result.mainCanvas.id);
+    assertEquals(run.canvases.find((c) => c.id === attachment!.id), undefined, 'the attached fragment left an empty canvas behind');
+    assertEquals(run.project.canvasCount, run.canvases.length, 'canvasCount counts a canvas that no longer exists');
     for (const o of run.observations) {
       const d = o.decisions.find((x) => x.placement.layer === result.regionId);
       assert(d, `frame ${o.frame}: no decision recorded for layer ${result.regionId}`);
@@ -561,5 +565,30 @@ Deno.test('geometry: a per-pane zoom fragments only the zooming pane, not its co
   } finally {
     // run.atlas (src/core/layers.ts's RegionAtlas) owns a core-resident buffer that nothing else frees.
     run.dispose();
+  }
+});
+
+// The ways the two core-resident wrappers can be misused or handed bad regions.
+Deno.test('layers: a disposed learner refuses to be read, and an atlas rejects regions it cannot label', () => {
+  const learner = new LayerLearner(48, 48);
+  learner.dispose();
+  assertThrows(() => learner.acc, Error, 'LayerLearner was disposed.');
+
+  const page: Region = { id: 'p', name: '内容画布 1', kind: 'moving', rect: { x: 0, y: 0, width: 32, height: 32 } };
+  // A mask that is not the size it declares: the core rejects it while the first plane is built, and the atlas
+  // releases what it had before rethrowing.
+  assertThrows(
+    () => new RegionAtlas([{ ...page, mask: new Uint8Array(3), maskWidth: 8, maskHeight: 8 }], 32, 32),
+    Error,
+    'mask does not match its declared 8×8',
+  );
+  const atlas = new RegionAtlas([page], 32, 32);
+  try {
+    assertEquals(atlas.code(page), 1);
+    // A nested container owns its parent's pixels, so its parent has to be one of the atlas's regions.
+    assertThrows(() => atlas.code({ ...page, id: 'box', parent: 'elsewhere' }), Error, 'names a parent elsewhere');
+    assertThrows(() => atlas.code({ ...page, id: 'stranger' }), Error, 'is not part of this atlas');
+  } finally {
+    atlas.dispose();
   }
 });

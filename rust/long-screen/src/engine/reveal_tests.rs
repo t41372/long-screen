@@ -43,6 +43,9 @@ fn decision(canvas: &str, layer: &str, x: f64, y: f64) -> ObservedDecision {
         y,
         skip: false,
         skipped: false,
+        deformed: false,
+        last_rest: None,
+        pieces: Vec::new(),
         occlusions: Vec::new(),
     }
 }
@@ -178,7 +181,8 @@ fn a_refused_memory_check_skips_the_stage_with_its_figures() {
         panic!("expected a memory check");
     };
     assert_eq!(stage, MemoryStage::Canvases);
-    let expected = (canvas_bytes(64, 96) + layer_bytes(64, 48) + 3 * 64 * 48 * 4) as f64;
+    // Three ring frames and one layer's first frame at rest.
+    let expected = (canvas_bytes(64, 96) + layer_bytes(64, 48) + 4 * 64 * 48 * 4) as f64;
     assert_eq!(bytes, expected);
     s.memory(false, 300.0 * 1048576.0 + 524288.0).unwrap();
     let Ok(Step::Done(Outcome::Skipped(d))) = s.step(&mut cache, 0.0) else {
@@ -280,6 +284,8 @@ fn observations_keep_only_the_decisions_the_stage_covers() {
     let mut s = session(6);
     let blind = |x: f64, y: f64, skip: bool| ObservedDecision {
         skipped: true,
+        deformed: false,
+        last_rest: None,
         skip,
         ..decision("world", "page", x, y)
     };
@@ -328,6 +334,8 @@ fn a_blind_frame_of_a_layer_that_moved_does_not_vote() {
             2,
             vec![ObservedDecision {
                 skipped: true,
+                deformed: false,
+                last_rest: None,
                 skip: true,
                 ..decision("world", "page", 0.0, 16.0)
             }],
@@ -417,7 +425,15 @@ fn a_whole_block_copy_settles_its_block() {
     let mut t = tile(32);
     let src: Vec<u8> = (0..64).map(|i| i as u8).collect();
     // Block (1, 1) of the tile: (16, 16).
-    write_block(&mut t, 32, (16, 16), 41, Kind::Coherent, |_| &src, false);
+    write_block(
+        &mut t,
+        32,
+        (16, 16),
+        41,
+        Kind::Coherent,
+        |_| &src,
+        Pixels::Whole,
+    );
     for r in 0..16 {
         let p = (16 + r) * 32 + 16;
         assert_eq!(&t.pixels[p * 4..p * 4 + 64], &src[..]);
@@ -432,7 +448,15 @@ fn a_whole_block_copy_settles_its_block() {
     assert_eq!(t.quality[3], REVEALED_QUALITY);
     // A provisional view copied whole is owned by its frame but settles nothing.
     let mut t = tile(32);
-    write_block(&mut t, 32, (0, 0), 5, Kind::Provisional, |_| &src, false);
+    write_block(
+        &mut t,
+        32,
+        (0, 0),
+        5,
+        Kind::Provisional,
+        |_| &src,
+        Pixels::Whole,
+    );
     assert_eq!(t.owner[0], 6);
     assert_eq!((t.conflicts[0], t.quality[0]), (3, 250));
     assert_eq!(t.provisional[0], 0xff);
@@ -446,7 +470,15 @@ fn a_masked_block_writes_only_its_opaque_pixels() {
         let alpha = if x % 2 == 0 { 255 } else { 0 };
         src[x * 4..x * 4 + 4].copy_from_slice(&[200, 100, 50, alpha]);
     }
-    write_block(&mut t, 32, (16, 0), 12, Kind::Fallback, |_| &src, true);
+    write_block(
+        &mut t,
+        32,
+        (16, 0),
+        12,
+        Kind::Fallback,
+        |_| &src,
+        Pixels::Opaque,
+    );
     let p = 16;
     assert_eq!(&t.pixels[p * 4..p * 4 + 4], &[200, 100, 50, 255]);
     assert_eq!(&t.pixels[(p + 1) * 4..(p + 1) * 4 + 4], &[7, 7, 7, 7]);
@@ -455,12 +487,85 @@ fn a_masked_block_writes_only_its_opaque_pixels() {
     assert_eq!(t.owner[1], 9);
     assert_eq!(t.provisional[p >> 3], 0xff);
     let mut t = tile(32);
-    write_block(&mut t, 32, (16, 0), 12, Kind::Edge, |_| &src, true);
+    write_block(
+        &mut t,
+        32,
+        (16, 0),
+        12,
+        Kind::Edge,
+        |_| &src,
+        Pixels::Opaque,
+    );
     assert_eq!(t.provisional[16 >> 3], 0b1010_1010);
     assert_eq!(
         (t.owner[1], t.conflicts[1], t.quality[1]),
         (13, 0, REVEALED_QUALITY)
     );
+}
+
+// Failure cases for a block a fixed bar cuts while the page rests at its edge (`BlockWrite::rows`): writing the rows
+// under the bar, taking the block's owner for a frame that wrote only part of it, or settling its conflicts.
+#[test]
+fn a_block_written_in_part_copies_its_rows_and_keeps_its_owner() {
+    let mut t = tile(32);
+    // An opaque frame's row.
+    let src: Vec<u8> = (0..64)
+        .map(|i| if i % 4 == 3 { 255 } else { i as u8 | 0x80 })
+        .collect();
+    let mut rows = [0u16; QUALITY_BLOCK];
+    rows[..8].fill(u16::MAX);
+    write_block(
+        &mut t,
+        32,
+        (16, 16),
+        41,
+        Kind::Component,
+        |_| &src,
+        Pixels::Rows(rows),
+    );
+    for r in 0..16 {
+        let p = (16 + r) * 32 + 16;
+        if r < 8 {
+            assert_eq!(&t.pixels[p * 4..p * 4 + 64], &src[..], "row {r}");
+            assert_eq!(
+                (t.coverage[p >> 3], t.provisional[p >> 3]),
+                (0xff, 0),
+                "row {r}"
+            );
+        } else {
+            assert_eq!(&t.pixels[p * 4..p * 4 + 64], &[7u8; 64][..], "row {r}");
+            assert_eq!(t.provisional[p >> 3], 0xff, "row {r}");
+        }
+    }
+    assert_eq!(t.owner, vec![9; 4]);
+    assert_eq!((t.conflicts[3], t.quality[3]), (3, 10));
+}
+
+// A block copy of some rows only reads those rows of its source: a frame shown with its pieces put back takes a block
+// at the region's edge from rows that end where the frame does (`kernels::reveal::run::remap`). Failure case: the
+// rows it does not copy read anyway, past the frame's last row.
+#[test]
+fn a_block_written_in_part_reads_only_its_rows() {
+    let mut t = tile(32);
+    let src: Vec<u8> = (0..64)
+        .map(|i| if i % 4 == 3 { 255 } else { 0x55 })
+        .collect();
+    let mut rows = [0u16; QUALITY_BLOCK];
+    rows[..5].fill(u16::MAX);
+    write_block(
+        &mut t,
+        32,
+        (16, 16),
+        41,
+        Kind::Component,
+        |r| {
+            assert!(r < 5, "row {r} read");
+            &src
+        },
+        Pixels::Rows(rows),
+    );
+    let p = 20 * 32 + 16;
+    assert_eq!(&t.pixels[p * 4..p * 4 + 64], &src[..]);
 }
 
 #[test]
